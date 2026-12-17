@@ -16,8 +16,9 @@ Vivino wine search and wine details.
 
 Fields marked `?` are left out when unknown. Both tools are read-only. A failed call returns `isError: true` with
 the JSON text `{"code", "message"}`, where `code` is one of `invalid_input`, `not_found`, `rate_limited`, `timeout`,
-`malformed_upstream`, `upstream_failure` or `provider_not_configured`. Messages never contain credentials or raw
-upstream responses.
+`malformed_upstream`, `upstream_failure` or `provider_not_configured`. Arguments that do not fit the input schema
+(missing, wrongly typed or unknown fields) are `invalid_input` too, and are rejected before any data source is asked.
+Messages never echo the arguments and never contain credentials or raw upstream responses.
 
 ## Run it
 
@@ -53,8 +54,9 @@ The image runs as UID 65532 (distroless `nonroot`).
 
 The server has **no client authentication**. The trusted host and network are the access boundary: anything that
 can reach the port can call the tools. To block DNS rebinding, `/mcp` rejects a missing or unexpected `Host` before
-dispatch: only `127.0.0.1:<port>` and `localhost:<port>`. When a request sends an `Origin`, it must be
-`http://127.0.0.1:<port>` or `http://localhost:<port>`. These checks are not authentication. Do not expose the port
+dispatch: exactly one `Host` header, `127.0.0.1:<port>` or `localhost:<port>`, and an absolute-form request target
+must name the same authority. When a request sends an `Origin`, it must be exactly `http://` plus that `Host` (no
+path, no other name or port). These checks are not authentication. Do not expose the port
 beyond the host. A publicly pullable image does not make the service public.
 
 ### Connect a client
@@ -106,6 +108,12 @@ gh api repos/StephanMeijer/vivino-mcp/immutable-releases   # must show "enabled"
 gh variable set VIVINO_RELEASE_ENABLED --body true
 ```
 
+`release` and `resume-release` refuse to tag or publish unless that same check answers `"enabled": true`, and
+re-check right before publishing. Reading the setting needs repository administration read access, which the workflow
+token may not have. If the run refuses with "cannot confirm immutable releases are enabled (403)", store a
+fine-grained token for this repository only, with **Administration: read-only** and nothing else, as the secret
+`IMMUTABLE_RELEASES_TOKEN`. It is used for that one request.
+
 ### Cutting a release
 
 1. Prepare the version locally with [release-plz](https://release-plz.dev) (`release-plz update`, configured in
@@ -124,8 +132,11 @@ run of the canonical `ci.yml` on `main` of this repository, at that exact SHA, s
 whose body carries a machine-readable marker (version, SHA, CI run and attempt). It uploads the same record as
 `release-source.json`, creates the tag only once both agree and `main` has not moved, and publishes the release after
 checking the peeled tag. The image is built natively per architecture from the commit in that immutable record. It is
-published as one multi-platform tag with OCI `source` and `revision`, and is never overwritten. If the tag already holds the
-same revision on both platforms, nothing changes; anything else fails. The release is complete when anonymous
+published as one multi-platform tag with OCI `source` and `revision`. The publisher looks the tag up first and again
+right before pushing. It never replaces an image it finds: if the tag already holds the same revision with exactly one
+image per platform, nothing changes; anything else fails. Workflow runs for a version are serialized. The registry
+offers no atomic "create if absent", so a push from outside the workflow between the last lookup and the push is not
+prevented; that is why release tags must never be pushed by hand. The release is complete when anonymous
 `docker pull` works for both platforms. **For the first release**, set the new GHCR package to public
 (package settings → Change visibility) and re-run the `verify-public` jobs.
 
