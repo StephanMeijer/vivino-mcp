@@ -181,15 +181,18 @@ def matches(registry: Registry, found: Found, revision: str, source: str) -> str
     annotations = index.get("annotations") or {}
     if annotations.get(REVISION) != revision or annotations.get(SOURCE) != source:
         return f"its revision is {annotations.get(REVISION)!r} from {annotations.get(SOURCE)!r}"
-    platforms = {}
+    # Exactly one descriptor per expected platform and nothing else: a client may pick any duplicate.
+    listed = []
     for entry in index.get("manifests", []):
         p = entry.get("platform") or {}
-        key = f"{p.get('os')}/{p.get('architecture')}"
-        if key in PLATFORMS:
-            platforms[key] = entry["digest"]
-    missing = [p for p in PLATFORMS if p not in platforms]
+        listed.append((f"{p.get('os')}/{p.get('architecture')}", entry.get("digest")))
+    names = [name for name, _ in listed]
+    missing = [p for p in PLATFORMS if p not in names]
     if missing:
         return f"it lacks {', '.join(missing)}"
+    if sorted(names) != sorted(PLATFORMS):
+        return f"it lists {sorted(names)}, not exactly one of each of {list(PLATFORMS)}"
+    platforms = dict(listed)
     for platform, digest in platforms.items():
         try:
             platform_image(registry, platform, digest, revision, source)

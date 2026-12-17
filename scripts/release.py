@@ -34,6 +34,8 @@ CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
 REQUIRED_JOBS = ("quality", "image-smoke-amd64", "image-smoke-arm64")
 ASSET = "release-source.json"
 GATE_VAR = "VIVINO_RELEASE_ENABLED"
+# Optional token allowed to read repository settings, for the immutable-releases check when GITHUB_TOKEN may not.
+SETTINGS_TOKEN_VAR = "IMMUTABLE_RELEASES_TOKEN"
 MARKER_RE = re.compile(r"<!-- vivino-mcp-release: (\{.*?\}) -->")
 VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -166,17 +168,18 @@ def tag_commit(gh: GitHub, tag: str) -> str | None:
 
 
 def ensure_immutable_releases(gh: GitHub) -> None:
-    """Refuses when the repository says immutable releases are off. A token that may not ask is not proof either
-    way; the published release's own `immutable` flag is then checked after publishing."""
-    status, _, data = gh.request("GET", f"/repos/{REPO}/immutable-releases")
+    """Refuses unless the repository affirmatively reports immutable releases enabled. Asked with
+    IMMUTABLE_RELEASES_TOKEN when set (reading the setting needs repository administration read access), otherwise
+    with the workflow token; a denied or unclear answer is a refusal, never permission."""
+    settings = GitHub(gh.api_url, os.environ.get(SETTINGS_TOKEN_VAR) or gh.token)
+    status, _, data = settings.request("GET", f"/repos/{REPO}/immutable-releases")
     if status == 200 and json.loads(data).get("enabled") is True:
         print("immutable releases: enabled")
         return
     if status in (200, 404):
         raise Refused("immutable releases are not enabled for the repository")
-    if status == 403:
-        print("immutable releases: this token may not check; the published release's flag is verified instead")
-        return
+    if status in (401, 403):
+        raise Refused(f"cannot confirm immutable releases are enabled ({status}); set {SETTINGS_TOKEN_VAR} (README)")
     raise Refused(f"immutable releases lookup answered {status}")
 
 
@@ -310,16 +313,23 @@ def upload_asset(gh: GitHub, release: dict[str, Any], record: dict[str, Any]) ->
     print(f"uploaded {ASSET} to release {release['id']}")
 
 
+def require_matching_draft(gh: GitHub, release_id: int, record: dict[str, Any]) -> dict[str, Any]:
+    """Re-reads the release: it must still be an unpublished draft for the record's tag, carrying the record."""
+    release = gh.json("GET", f"/repos/{REPO}/releases/{release_id}")
+    if not release.get("draft") or release.get("tag_name") != record["tag"] or marker(release) != record:
+        raise Refused(f"release {release_id} is no longer the matching draft for {record['tag']}")
+    return release
+
+
 def create_tag(gh: GitHub, tag: str, sha: str) -> None:
     gh.json("POST", f"/repos/{REPO}/git/refs", {"ref": f"refs/tags/{tag}", "sha": sha}, ok=(201,))
     print(f"created tag {tag} at {sha}")
 
 
 def finish(gh: GitHub, release_id: int, record: dict[str, Any]) -> None:
-    """Publishes the draft once its marker, its asset and the peeled tag all agree with `record`."""
-    release = gh.json("GET", f"/repos/{REPO}/releases/{release_id}")
-    if not release.get("draft") or marker(release) != record:
-        raise Refused(f"release {release_id} is no longer the matching draft")
+    """Publishes the draft once its tag name, marker, asset and the peeled tag all agree with `record`."""
+    ensure_immutable_releases(gh)
+    require_matching_draft(gh, release_id, record)
     if read_asset(gh, release_id) != record:
         raise Refused(f"{ASSET} of release {release_id} does not match")
     if tag_commit(gh, record["tag"]) != record["sha"]:
@@ -342,52 +352,61 @@ def release(gh: GitHub, version: str, sha: str, source_dir: Path) -> str:
     if head != sha:
         raise Refused(f"{sha} is not current {MAIN} ({head}); a matching draft can be finished with resume-release")
     check_source(source_dir, version, sha)
-    run_id, attempt = verify_ci(gh, sha)
     existing = tag_commit(gh, tag)
     if existing is not None:
         raise Refused(f"tag {tag} already exists at {existing}; use resume-release only for a matching draft")
     if gh.get_or_none(f"/repos/{REPO}/releases/tags/{tag}") is not None:
         raise Refused(f"release {tag} is already published; use recover-image for a missing image")
-    record = record_for(version, sha, run_id, attempt)
     drafts = drafts_for(gh, tag)
     if len(drafts) > 1:
         raise Refused(f"{len(drafts)} drafts exist for {tag}; resolve by hand")
     if drafts:
+        # A retry keeps the CI run and attempt the draft recorded, re-verified, even if CI ran again since.
         draft = drafts[0]
-        if marker(draft) != record:
-            raise Refused(f"draft {draft['id']} for {tag} has a different marker; see cleanup-draft")
+        record = marker_record(draft, version, sha)
+        verify_ci(gh, sha, record["ci_run_id"], record["ci_run_attempt"])
         print(f"retrying matching draft {draft['id']}")
     else:
+        run_id, attempt = verify_ci(gh, sha)
+        record = record_for(version, sha, run_id, attempt)
         draft = create_draft(gh, record)
     asset = read_asset(gh, draft["id"])
     if asset is None:
         upload_asset(gh, draft, record)
     elif asset != record:
         raise Refused(f"{ASSET} of draft {draft['id']} does not match")
-    # Both records agree before the tag exists.
-    draft = gh.json("GET", f"/repos/{REPO}/releases/{draft['id']}")
-    if marker(draft) != record or read_asset(gh, draft["id"]) != record:
+    # Both records agree, the draft still targets this tag, and main has not moved, before the tag exists.
+    require_matching_draft(gh, draft["id"], record)
+    if read_asset(gh, draft["id"]) != record:
         raise Refused(f"draft {draft['id']} and {ASSET} disagree")
     head = main_head(gh)
     if head != sha:
         raise Refused(f"{MAIN} moved to {head} before tagging; finish with resume-release")
+    ensure_immutable_releases(gh)
     create_tag(gh, tag, sha)
     finish(gh, draft["id"], record)
     return sha
 
 
+def marker_record(draft: dict[str, Any], version: str, sha: str) -> dict[str, Any]:
+    """The draft's marker, which must name `version` at `sha` and be a well-formed record."""
+    found = marker(draft)
+    if not found or found.get("version") != version or found.get("sha") != sha:
+        raise Refused(f"draft {draft['id']} for v{version} has a different marker; see cleanup-draft")
+    record = record_for(version, sha, found.get("ci_run_id"), found.get("ci_run_attempt"))
+    if found != record or not all(isinstance(record[k], int) for k in ("ci_run_id", "ci_run_attempt")):
+        raise Refused(f"draft {draft['id']} marker is malformed")
+    return record
+
+
 def resume_release(gh: GitHub, version: str, sha: str, source_dir: Path) -> str:
     tag = f"v{version}"
+    ensure_immutable_releases(gh)
     drafts = drafts_for(gh, tag)
     if len(drafts) != 1:
         raise Refused(f"expected one draft for {tag}, found {len(drafts)}")
     draft = drafts[0]
-    found = marker(draft)
-    if not found or found.get("version") != version or found.get("sha") != sha:
-        raise Refused(f"draft {draft['id']} marker does not name {version} at {sha}")
-    record = record_for(version, sha, found.get("ci_run_id"), found.get("ci_run_attempt"))
-    if found != record:
-        raise Refused(f"draft {draft['id']} marker is malformed")
+    record = marker_record(draft, version, sha)
     if read_asset(gh, draft["id"]) != record:
         raise Refused(f"{ASSET} of draft {draft['id']} is missing or does not match its marker")
     check_source(source_dir, version, sha)
@@ -396,6 +415,7 @@ def resume_release(gh: GitHub, version: str, sha: str, source_dir: Path) -> str:
         raise Refused(f"{sha} is not in {MAIN}'s history")
     existing = tag_commit(gh, tag)
     if existing is None:
+        require_matching_draft(gh, draft["id"], record)
         create_tag(gh, tag, sha)
     elif existing != sha:
         raise Refused(f"tag {tag} points to {existing}, not {sha}")

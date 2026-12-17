@@ -65,6 +65,8 @@ jobs:
       - name: ${{ inputs.mode }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Read-only access to repository administration, only to confirm immutable releases are on (README).
+          IMMUTABLE_RELEASES_TOKEN: ${{ secrets.IMMUTABLE_RELEASES_TOKEN }}
           VIVINO_RELEASE_ENABLED: ${{ vars.VIVINO_RELEASE_ENABLED }}
           MODE: ${{ inputs.mode }}
           VERSION: ${{ inputs.version }}

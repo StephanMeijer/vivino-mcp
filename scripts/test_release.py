@@ -79,6 +79,10 @@ class FakeGitHub:
         self.runs: list[dict[str, Any]] = []
         self.jobs: dict[tuple[int, int], list[dict[str, Any]]] = {}
         self.immutable_check: tuple[int, dict[str, Any]] = (200, {"enabled": True, "enforced_by_owner": False})
+        # When set, only this bearer token may read the setting (like GitHub's admin-read requirement).
+        self.settings_token: str | None = None
+        # Called (under the lock) right after a tag is created, to model a concurrent change.
+        self.after_tag: Any = None
         self.publish_immutable = True
         self.faults: list[tuple[str, str, int]] = []
         self.writes: list[tuple[str, str]] = []
@@ -182,6 +186,8 @@ class FakeGitHub:
         missing = (404, {"message": "Not Found"}, None)
 
         if method == "GET" and p == f"{base}/immutable-releases":
+            if self.settings_token and headers.get("Authorization") != f"Bearer {self.settings_token}":
+                return 403, {"message": "Resource not accessible by integration"}, None
             status, body = self.immutable_check
             return status, body, None
         if method == "GET" and p == f"{base}/actions/workflows/ci.yml":
@@ -207,6 +213,8 @@ class FakeGitHub:
             if self.tag(ref.removeprefix("refs/tags/")):
                 return 422, {"message": "Reference already exists"}, None
             git(self.repo, "update-ref", ref, sha)
+            if self.after_tag:
+                self.after_tag()
             return 201, {"ref": ref, "object": {"type": "commit", "sha": sha}}, None
         if method == "GET" and (m := re.fullmatch(rf"{base}/compare/([0-9a-f]+)\.\.\.main", p)):
             head = git(self.repo, "rev-parse", "main")
@@ -281,7 +289,7 @@ class ReleaseRehearsal(unittest.TestCase):
         self.addCleanup(self.gh.close)
         self.gate = "true"
 
-    def run_mode(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def run_mode(self, *args: str, **extra_env: str) -> subprocess.CompletedProcess[str]:
         """Runs release.py; the source checkout is the disposable repository at --sha."""
         args_list = list(args)
         if "--source-dir" in args_list:
@@ -290,13 +298,13 @@ class ReleaseRehearsal(unittest.TestCase):
         output = self.root / "github-output"
         output.write_text("")
         env = {"GITHUB_API_URL": self.gh.url, "GITHUB_REPOSITORY": REPO, "VIVINO_RELEASE_ENABLED": self.gate,
-               "GITHUB_OUTPUT": str(output)}
+               "GITHUB_OUTPUT": str(output), **extra_env}
         result = run_script("release.py", args_list, env)
         result.outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())  # type: ignore[attr-defined]
         return result
 
-    def release(self, version: str, sha: str, mode: str = "release") -> subprocess.CompletedProcess[str]:
-        return self.run_mode(mode, "--version", version, "--sha", sha, "--source-dir", str(self.gh.repo))
+    def release(self, version: str, sha: str, mode: str = "release", **env: str) -> subprocess.CompletedProcess[str]:
+        return self.run_mode(mode, "--version", version, "--sha", sha, "--source-dir", str(self.gh.repo), **env)
 
     def refused(self, result: subprocess.CompletedProcess[str], reason: str) -> None:
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -399,19 +407,68 @@ class ReleaseRehearsal(unittest.TestCase):
                      "MAJOR.MINOR.PATCH")
         self.assertEqual(self.gh.writes, [])
 
-    def test_immutable_releases_must_be_on(self) -> None:
+    def test_immutable_releases_must_be_affirmatively_on_before_tagging_or_publishing(self) -> None:
         sha = self.gh.commit()
         self.gh.ci_run(sha)
-        self.gh.immutable_check = (200, {"enabled": False, "enforced_by_owner": False})
-        self.refused(self.release("0.1.0", sha), "immutable releases are not enabled")
-        self.gh.immutable_check = (404, {"message": "Not Found"})
-        self.refused(self.release("0.1.0", sha), "immutable releases are not enabled")
+        for check, reason in (
+            ((200, {"enabled": False, "enforced_by_owner": False}), "immutable releases are not enabled"),
+            ((404, {"message": "Not Found"}), "immutable releases are not enabled"),
+            ((403, {"message": "Resource not accessible by integration"}), "cannot confirm immutable releases"),
+            ((500, {"message": "oops"}), "immutable releases lookup answered 500"),
+        ):
+            self.gh.immutable_check = check
+            self.refused(self.release("0.1.0", sha), reason)
         self.assertEqual(self.gh.writes, [])
-        # A token that may not ask proceeds, but a mutable result is caught, and publishing refuses it.
-        self.gh.immutable_check = (403, {"message": "Resource not accessible by integration"})
-        self.gh.publish_immutable = False
+
+        # A draft with its provenance but no tag: resume refuses too, leaving it unpublished and untagged.
+        self.gh.immutable_check = (200, {"enabled": True, "enforced_by_owner": False})
+        self.gh.fault("POST", r"/git/refs$", 500)
+        self.refused(self.release("0.1.0", sha), "answered 500")
+        self.gh.immutable_check = (404, {"message": "Not Found"})
+        self.refused(self.release("0.1.0", sha, "resume-release"), "immutable releases are not enabled")
+        self.assertIsNone(self.gh.tag("v0.1.0"))
+        self.assertEqual(len(self.drafts()), 1)
+        self.assertFalse([w for w in self.gh.writes if w[0] == "PATCH"])
+
+        # Only a settings-reading token may ask: without it, refused; with IMMUTABLE_RELEASES_TOKEN, it proceeds.
+        self.gh.immutable_check = (200, {"enabled": True, "enforced_by_owner": False})
+        self.gh.settings_token = "rehearsal-settings-token"
+        self.refused(self.release("0.1.0", sha, "resume-release"), "are enabled (403)")
+        ok = self.release("0.1.0", sha, "resume-release", IMMUTABLE_RELEASES_TOKEN="rehearsal-settings-token")
+        self.assertEqual(ok.returncode, 0)
+        self.assertTrue(self.published("0.1.0")["immutable"])
+
+    def test_a_release_that_still_publishes_mutable_is_caught_and_never_imaged(self) -> None:
+        sha = self.gh.commit()
+        self.gh.ci_run(sha)
+        self.gh.publish_immutable = False  # the setting said enabled, the release did not honor it
         self.refused(self.release("0.1.0", sha), "is NOT immutable")
         self.refused(self.run_mode("provenance", "--version", "0.1.0"), "is not immutable")
+
+    def test_draft_retargeted_while_tagging_is_never_published(self) -> None:
+        sha = self.gh.commit()
+        self.gh.ci_run(sha)
+
+        def retarget() -> None:
+            for release in self.gh.releases.values():
+                release["tag_name"] = "v0.1.1"
+
+        self.gh.after_tag = retarget
+        self.refused(self.release("0.1.0", sha), "is no longer the matching draft for v0.1.0")
+        self.assertFalse([w for w in self.gh.writes if w[0] == "PATCH"])
+        self.assertTrue(all(r["draft"] for r in self.gh.releases.values()))
+
+    def test_retry_keeps_the_drafts_ci_attempt_after_ci_reruns(self) -> None:
+        sha = self.gh.commit()
+        original = self.gh.ci_run(sha)
+        self.gh.fault("POST", r"/uploads/", 503)
+        self.refused(self.release("0.1.0", sha), "answered 503")
+        self.gh.ci_run(sha)  # CI ran again for the same commit: a newer successful run exists
+        result = self.release("0.1.0", sha)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(f"CI: run {original} attempt 1", result.stdout)
+        (asset,) = self.gh.assets.values()
+        self.assertEqual(json.loads(asset["content"])["ci_run_id"], original)
 
     def test_moved_tag_with_same_cargo_version_is_refused(self) -> None:
         stale = self.gh.commit()
@@ -721,6 +778,14 @@ class DisposableRegistry(PublisherCase):
         amd, arm = self.image("linux/amd64", rev), self.image("linux/arm64", rev)
         existing = self.index("0.1.0", [("linux/amd64", amd)], rev)
         self.refused(self.publish(rev, amd, arm), "lacks linux/arm64")
+        self.assertEqual(self.tag(), existing)
+
+    def test_duplicate_platform_descriptor_is_a_conflict(self) -> None:
+        rev, stale = "9" * 40, "8" * 40
+        amd, arm = self.image("linux/amd64", rev), self.image("linux/arm64", rev)
+        existing = self.index("0.1.0", [("linux/amd64", self.image("linux/amd64", stale)), ("linux/amd64", amd),
+                                        ("linux/arm64", arm)], rev)
+        self.refused(self.publish(rev, amd, arm), "not exactly one of each")
         self.assertEqual(self.tag(), existing)
 
     def test_platform_images_must_match_provenance_before_anything_is_tagged(self) -> None:
