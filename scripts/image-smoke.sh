@@ -89,6 +89,38 @@ docker network create --driver bridge "$svc_net" >/dev/null
 docker network create --driver bridge "$peer_net" >/dev/null
 echo "service network: $svc_net | peer network: $peer_net"
 
+step "Effective firewall for these networks"
+# `docker info` reports the firewall backend only from Engine 28.2; read the daemon config and the live rules instead.
+if [ -r /etc/docker/daemon.json ]; then
+  echo "daemon.json: $(tr -s ' \n' ' ' </etc/docker/daemon.json)"
+else
+  echo "daemon.json: absent (Docker defaults: iptables management on)"
+fi
+svc_bridge=br-$(docker network inspect "$svc_net" --format '{{.Id}}' | cut -c1-12)
+peer_bridge=br-$(docker network inspect "$peer_net" --format '{{.Id}}' | cut -c1-12)
+echo "bridges: $svc_net=$svc_bridge, $peer_net=$peer_bridge"
+if sudo -n true 2>/dev/null; then
+  rules=""
+  if sudo -n iptables -S >/dev/null 2>&1; then
+    echo "iptables: $(sudo -n iptables --version)"
+    rules=$(sudo -n iptables -S)
+    echo "Docker chains: $(grep -E '^-N DOCKER' <<<"$rules" | cut -d' ' -f2 | tr '\n' ' ')"
+  fi
+  if command -v nft >/dev/null 2>&1 && sudo -n nft list ruleset >/dev/null 2>&1; then
+    nft_rules=$(sudo -n nft list ruleset)
+    echo "nftables: $(grep -c . <<<"$nft_rules") ruleset lines, $(grep -c "$svc_bridge" <<<"$nft_rules" || true) mention $svc_bridge"
+    rules="$rules"$'\n'"$nft_rules"
+  fi
+  echo "rules mentioning $svc_bridge:"
+  bridge_rules=$(grep -F -- "$svc_bridge" <<<"$rules" || true)
+  while IFS= read -r line; do echo "  $line"; done <<<"$bridge_rules"
+  # Docker's bridge isolation: traffic between user-defined bridges is dropped.
+  grep -qiE 'drop|isolation' <<<"$bridge_rules" ||
+    fail "no Docker isolation rule for $svc_bridge: the firewall is not the supported default"
+else
+  echo "firewall rules: not readable without passwordless sudo here (CI runners record and check them)"
+fi
+
 step "Outbound access from the service network"
 code=$(docker run --rm --network "$svc_net" "$curl_image" -sS -o /dev/null -w '%{http_code}' --max-time 15 "$outbound_url") ||
   fail "no outbound access from $svc_net"
