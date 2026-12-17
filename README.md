@@ -121,7 +121,20 @@ fine-grained token for this repository only, with **Administration: read-only** 
    `release-plz.toml`; it bumps `Cargo.toml`/`Cargo.lock` and writes `## [X.Y.Z]` in `CHANGELOG.md`), review it, and
    open a normal pull request. (The first release, `0.1.0`, gets a hand-written changelog section.)
 2. Merge it, and wait for CI on the resulting `main` push to succeed.
-3. Dispatch the release for exactly that commit:
+3. **Live smoke on the landed commit, before enabling or dispatching.** Check out the exact landed `main` SHA, build
+   it, and run one authorized `search_wines` then `get_wine_details` round trip with the ID that search returned.
+   Record a sanitized pre-dispatch note (no credentials, tokens or raw upstream bodies) in the release PR or an issue:
+   - the full landed SHA, and the full SHA of the build the smoke ran against (`git rev-parse HEAD`); they must
+     be identical;
+   - the trusted CI run: canonical `ci.yml`, event `push`, branch `main`, that same SHA, its run ID and attempt, and
+     `quality`, `image-smoke-amd64` and `image-smoke-arm64` all `success` in that attempt;
+   - the sanitized search result (IDs and names) and the details result for one of those IDs;
+   - `Cargo.toml` version, the `## [X.Y.Z]` changelog heading and the dispatch inputs `version=X.Y.Z sha=<same SHA>`;
+   - `gh api repos/StephanMeijer/vivino-mcp/immutable-releases` showing `"enabled": true`.
+
+   A smoke run on a PR branch or an earlier commit does not count. If anything differs, fix and repeat from step 1.
+   Only then set `VIVINO_RELEASE_ENABLED=true` (first release) and dispatch.
+4. Dispatch the release for exactly that commit:
 
    ```sh
    gh workflow run release.yml --ref main -f mode=release -f version=X.Y.Z -f sha=<full SHA of main>
