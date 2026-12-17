@@ -118,8 +118,10 @@ fine-grained token for this repository only, with **Administration: read-only** 
 ### Cutting a release
 
 1. Prepare the version locally with [release-plz](https://release-plz.dev) (`release-plz update`, configured in
-   `release-plz.toml`; it bumps `Cargo.toml`/`Cargo.lock` and writes `## [X.Y.Z]` in `CHANGELOG.md`), review it, and
-   open a normal pull request. (The first release, `0.1.0`, gets a hand-written changelog section.)
+   `release-plz.toml`). It bumps `Cargo.toml`/`Cargo.lock` and generates the `## [X.Y.Z]` section of `CHANGELOG.md`
+   from the Conventional Commits; for the first release it keeps `0.1.0` and creates the file. Review it and open a
+   normal pull request. `CHANGELOG.md` is only ever written by release-plz: never edit it by hand, and fix a wrong
+   entry by fixing the commit message history or release-plz configuration instead.
 2. Merge it, and wait for CI on the resulting `main` push to succeed.
 3. **Live smoke on the landed commit, before enabling or dispatching.** Check out the exact landed `main` SHA, build
    it, and run one authorized `search_wines` then `get_wine_details` round trip with the ID that search returned.
