@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::IntoResponse;
 use axum::{Router, middleware, routing::get};
 use rmcp::transport::streamable_http_server::{
@@ -74,6 +74,36 @@ pub fn allowed_origins(host_port: u16) -> [String; 2] {
     allowed_hosts(host_port).map(|host| format!("http://{host}"))
 }
 
+/// Whether a request to `/mcp` may reach MCP dispatch: exactly one `Host` header (the server speaks HTTP/1 only, so
+/// there is no `:authority` fallback), equal to an accepted loopback authority; an absolute-form target naming the same
+/// authority; and, when an `Origin` is sent, exactly one, equal to `http://<that Host>` (no path, query or other port).
+/// `400` for a missing or unreadable `Host`, `403` for anything else that does not match.
+pub fn check_loopback_request(host_port: u16, uri: &Uri, headers: &HeaderMap) -> Result<(), StatusCode> {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let (Some(host), None) = (hosts.next(), hosts.next()) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let host = host.to_str().map_err(|_| StatusCode::BAD_REQUEST)?.to_ascii_lowercase();
+    if !allowed_hosts(host_port).contains(&host) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if uri.authority().is_some_and(|a| !a.as_str().eq_ignore_ascii_case(&host)) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    match (origins.next(), origins.next()) {
+        (None, _) => Ok(()),
+        (Some(origin), None)
+            if origin
+                .to_str()
+                .is_ok_and(|o| o.eq_ignore_ascii_case(&format!("http://{host}"))) =>
+        {
+            Ok(())
+        }
+        _ => Err(StatusCode::FORBIDDEN),
+    }
+}
+
 /// Bounds the work of every route added to `router` so far: `max` requests at once across all of them, each answered
 /// `408` after `timeout`. The slot is taken inside the timed future, so waiting for one counts towards `timeout`.
 fn limits<S: Clone + Send + Sync + 'static>(router: Router<S>, max: usize, timeout: Duration) -> Router<S> {
@@ -114,6 +144,18 @@ pub fn app(provider: Arc<dyn WineProvider>, host_port: u16) -> Router {
         MAX_CONCURRENT_REQUESTS,
         REQUEST_TIMEOUT,
     )
+    // Outermost route layer, so a rejected request takes no slot. rmcp repeats a (looser) Host/Origin check inside.
+    .route_layer(middleware::from_fn(
+        move |req: axum::extract::Request, next: middleware::Next| async move {
+            match check_loopback_request(host_port, req.uri(), req.headers()) {
+                Ok(()) => next.run(req).await,
+                Err(status) => {
+                    tracing::warn!(status = status.as_u16(), "rejected /mcp request: Host or Origin not accepted");
+                    status.into_response()
+                }
+            }
+        },
+    ))
     // Method and path only: no query strings, headers or bodies in the log. Added before /healthz to keep probes out.
     .layer(
         tower_http::trace::TraceLayer::new_for_http()
@@ -153,6 +195,57 @@ mod tests {
         assert!(HttpConfig::from_vars(vars(&[(HOST_PORT_VAR, "0")])).is_err());
         assert!(HttpConfig::from_vars(vars(&[(HOST_PORT_VAR, "x")])).is_err());
         assert!(HttpConfig::from_vars(vars(&[(ADDR_VAR, "127.0.0.1:0")])).is_err());
+    }
+
+    fn check(uri: &str, headers: &[(&str, &str)]) -> Result<(), StatusCode> {
+        let mut map = HeaderMap::new();
+        for (k, v) in headers {
+            map.append(
+                header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        check_loopback_request(9, &uri.parse().unwrap(), &map)
+    }
+
+    #[test]
+    fn loopback_request_rules() {
+        assert_eq!(check("/mcp", &[("host", "127.0.0.1:9")]), Ok(()));
+        assert_eq!(
+            check("/mcp", &[("host", "LOCALHOST:9"), ("origin", "http://localhost:9")]),
+            Ok(())
+        );
+        assert_eq!(check("http://127.0.0.1:9/mcp", &[("host", "127.0.0.1:9")]), Ok(()));
+        assert_eq!(check("/mcp", &[]), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(
+            check("/mcp", &[("host", "127.0.0.1:9"), ("host", "127.0.0.1:9")]),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        for (uri, headers) in [
+            ("/mcp", vec![("host", "127.0.0.1")]),
+            ("/mcp", vec![("host", "[::1]:9")]),
+            ("http://evil.example/mcp", vec![("host", "127.0.0.1:9")]),
+            ("/mcp", vec![("host", "127.0.0.1:9"), ("origin", "http://localhost:9")]),
+            (
+                "/mcp",
+                vec![("host", "127.0.0.1:9"), ("origin", "http://127.0.0.1:9/x")],
+            ),
+            (
+                "/mcp",
+                vec![("host", "127.0.0.1:9"), ("origin", "http://127.0.0.1:9?x")],
+            ),
+            ("/mcp", vec![("host", "127.0.0.1:9"), ("origin", "null")]),
+            (
+                "/mcp",
+                vec![
+                    ("host", "127.0.0.1:9"),
+                    ("origin", "http://127.0.0.1:9"),
+                    ("origin", "http://evil.example"),
+                ],
+            ),
+        ] {
+            assert_eq!(check(uri, &headers), Err(StatusCode::FORBIDDEN), "{uri} {headers:?}");
+        }
     }
 
     #[test]

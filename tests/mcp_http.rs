@@ -204,12 +204,24 @@ async fn empty_results_bad_input_and_upstream_failures_are_distinct() {
         ("search_wines", json!({"query": "barolo", "limit": 0})),
         ("search_wines", json!({"query": "barolo", "limit": 26})),
         ("search_wines", json!({"query": "x".repeat(201)})),
+        ("search_wines", json!({})),
+        ("search_wines", json!({"query": 7})),
+        ("search_wines", json!({"query": "barolo", "limit": -1})),
+        ("search_wines", json!({"query": "barolo", "limit": "5"})),
+        ("search_wines", json!({"query": "barolo", "sort": "price"})),
+        ("get_wine_details", json!({"wine_id": ["barolo-1"]})),
         ("get_wine_details", json!({"wine_id": "https://www.vivino.com/wines/1"})),
         ("get_wine_details", json!({"wine_id": ""})),
     ] {
         let error = failure(&call(&client, tool, args.clone()).await);
-        println!("observed: {tool}({args}) -> {error}");
+        let shown = if args.to_string().len() > 80 {
+            "<201-char query>".to_owned()
+        } else {
+            args.to_string()
+        };
+        println!("observed: {tool}({shown}) -> {error}");
         assert_eq!(error["code"], "invalid_input");
+        assert_eq!(error.as_object().unwrap().len(), 2, "only code and message: {error}");
     }
     assert_eq!(
         fixture.calls().len(),
@@ -302,8 +314,19 @@ async fn host_and_origin_are_checked_before_dispatch() {
     let reached = fixture.calls().len();
     assert_eq!(reached, 2);
 
-    let rejected: [(&str, Vec<&str>); 7] = [
+    let localhost_origin = format!("Origin: http://localhost:{port}");
+    let origin_with_path = format!("Origin: http://127.0.0.1:{port}/x");
+    let rejected: [(&str, Vec<&str>); 10] = [
         ("missing Host, no Origin", vec![]),
+        ("two Host headers", vec![good_host.as_str(), localhost.as_str()]),
+        (
+            "right Host, Origin for the other loopback name",
+            vec![good_host.as_str(), localhost_origin.as_str()],
+        ),
+        (
+            "right Host, Origin with a path",
+            vec![good_host.as_str(), origin_with_path.as_str()],
+        ),
         ("wrong host, no Origin", vec!["Host: evil.example"]),
         ("wrong host with port, no Origin", vec!["Host: evil.example:80"]),
         ("right host, wrong port, no Origin", vec![wrong_port.as_str()]),
@@ -323,6 +346,19 @@ async fn host_and_origin_are_checked_before_dispatch() {
     for (case, headers) in rejected {
         let status = raw_status(port, "/mcp", &headers, call).await;
         println!("observed: {case} {headers:?} -> {status}");
+        assert!(status == 400 || status == 403, "{case}: {status}");
+    }
+    // Absolute-form targets: without Host, and naming another authority than Host.
+    for (case, target, headers) in [
+        ("absolute-form, no Host", format!("http://127.0.0.1:{port}/mcp"), vec![]),
+        (
+            "absolute-form to another authority",
+            "http://evil.example/mcp".to_owned(),
+            vec![good_host.as_str()],
+        ),
+    ] {
+        let status = raw_status(port, &target, &headers, call).await;
+        println!("observed: {case} POST {target} {headers:?} -> {status}");
         assert!(status == 400 || status == 403, "{case}: {status}");
     }
     assert_eq!(

@@ -2,11 +2,14 @@
 
 use std::sync::Arc;
 
-use rmcp::handler::server::tool::{IntoCallToolResult, ToolRouter};
+use rmcp::handler::server::tool::{IntoCallToolResult, ToolRouter, schema_for_type};
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{CallToolResponse, CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{
+    CallToolResponse, CallToolResult, ContentBlock, Implementation, JsonObject, ServerCapabilities, ServerConfig,
+};
 use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::provider::{ProviderError, WineProvider};
@@ -17,6 +20,7 @@ const INSTRUCTIONS: &str = "Read-only Vivino wine data. Use search_wines to find
                             object with a stable `code` and a `message`.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SearchWinesParams {
     /// Free text: a wine, producer, region or grape. Surrounding whitespace is ignored.
     pub query: String,
@@ -26,6 +30,7 @@ pub struct SearchWinesParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GetWineDetailsParams {
     /// An id from a search_wines result. Not a URL.
     pub wine_id: String,
@@ -49,6 +54,21 @@ pub enum ErrorCode {
 pub struct ToolFailure {
     pub code: ErrorCode,
     pub message: String,
+}
+
+/// Arguments as the advertised schema describes them. Decoding happens here rather than in rmcp's `Parameters<T>`, so
+/// a missing field, a wrong type or an out-of-range number is an `invalid_input` tool error like any other bad input,
+/// and the message never echoes the arguments.
+fn decode<T: DeserializeOwned>(tool: &'static str, args: JsonObject) -> Result<T, ToolFailure> {
+    serde_json::from_value(serde_json::Value::Object(args)).map_err(|_| {
+        logged(
+            tool,
+            ToolFailure {
+                code: ErrorCode::InvalidInput,
+                message: format!("arguments do not match the {tool} input schema"),
+            },
+        )
+    })
 }
 
 impl From<InputError> for ToolFailure {
@@ -115,12 +135,14 @@ impl VivinoServer {
     #[tool(
         description = "Search Vivino wines by free text (wine, producer, region or grape). Returns up to `limit` \
                        wines with an id for get_wine_details; an empty list means no match.",
+        input_schema = schema_for_type::<SearchWinesParams>(),
         annotations(title = "Search wines", read_only_hint = true, open_world_hint = true)
     )]
     pub async fn search_wines(
         &self,
-        Parameters(params): Parameters<SearchWinesParams>,
+        Parameters(args): Parameters<JsonObject>,
     ) -> Result<Json<SearchResults>, ToolFailure> {
+        let params: SearchWinesParams = decode("search_wines", args)?;
         let parsed = SearchQuery::parse(&params.query).and_then(|q| Ok((q, Limit::parse(params.limit)?)));
         let (query, limit) = parsed.map_err(|e| logged("search_wines", e.into()))?;
         let mut wines = self
@@ -135,12 +157,14 @@ impl VivinoServer {
     #[tool(
         description = "Details of one wine by an id from search_wines: name, producer, region, style and grapes \
                        where known.",
+        input_schema = schema_for_type::<GetWineDetailsParams>(),
         annotations(title = "Get wine details", read_only_hint = true, open_world_hint = true)
     )]
     pub async fn get_wine_details(
         &self,
-        Parameters(params): Parameters<GetWineDetailsParams>,
+        Parameters(args): Parameters<JsonObject>,
     ) -> Result<Json<WineDetails>, ToolFailure> {
+        let params: GetWineDetailsParams = decode("get_wine_details", args)?;
         let id = WineId::parse(&params.wine_id).map_err(|e| logged("get_wine_details", e.into()))?;
         let details = self
             .provider
