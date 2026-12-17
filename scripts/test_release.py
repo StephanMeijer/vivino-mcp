@@ -37,7 +37,14 @@ REQUIRED_JOBS = ("quality", "image-smoke-amd64", "image-smoke-arm64")
 SOURCE = "https://github.com/StephanMeijer/vivino-mcp"
 REGISTRY_IMAGE = "registry:3.1.0@sha256:8a7c1aae9db5028cbc1cfe83e5969d270a50e8bc0b72eef3cc5657542ec383c9"
 # Never passed to the scripts: a rehearsal must not be able to reach anything real.
-CREDENTIAL_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "REGISTRY_USERNAME", "REGISTRY_PASSWORD")
+CREDENTIAL_VARS = (
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "IMMUTABLE_RELEASES_TOKEN",
+    "REGISTRY_USERNAME",
+    "REGISTRY_PASSWORD",
+)
 
 
 def git(repo: Path, *args: str) -> str:
@@ -81,8 +88,13 @@ class FakeGitHub:
         self.immutable_check: tuple[int, dict[str, Any]] = (200, {"enabled": True, "enforced_by_owner": False})
         # When set, only this bearer token may read the setting (like GitHub's admin-read requirement).
         self.settings_token: str | None = None
+        # Answers for the next immutable-releases lookups, before falling back to immutable_check.
+        self.immutable_sequence: list[tuple[int, dict[str, Any]]] = []
+        self.settings_auth: list[str | None] = []
         # Called (under the lock) right after a tag is created, to model a concurrent change.
         self.after_tag: Any = None
+        # Called (under the lock) after each answer is built, so it changes state for later requests only.
+        self.after_request: Any = None
         self.publish_immutable = True
         self.faults: list[tuple[str, str, int]] = []
         self.writes: list[tuple[str, str]] = []
@@ -172,6 +184,11 @@ class FakeGitHub:
                     if self.command in ("POST", "PATCH", "PUT", "DELETE"):
                         fake.writes.append((self.command, self.path))
                     status, body, headers = fake.route(self.command, self.path, raw, self.headers)
+                    if body is not None and not isinstance(body, bytes):
+                        body = json.dumps(body).encode()
+                        headers = {**(headers or {}), "Content-Type": "application/json"}
+                    if fake.after_request:
+                        fake.after_request(self.command, self.path)
                 self._send(status, body, headers)
 
             do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = _any
@@ -186,9 +203,10 @@ class FakeGitHub:
         missing = (404, {"message": "Not Found"}, None)
 
         if method == "GET" and p == f"{base}/immutable-releases":
+            self.settings_auth.append(headers.get("Authorization"))
             if self.settings_token and headers.get("Authorization") != f"Bearer {self.settings_token}":
                 return 403, {"message": "Resource not accessible by integration"}, None
-            status, body = self.immutable_check
+            status, body = self.immutable_sequence.pop(0) if self.immutable_sequence else self.immutable_check
             return status, body, None
         if method == "GET" and p == f"{base}/actions/workflows/ci.yml":
             return 200, {"id": CI_WORKFLOW_ID, "path": CI_PATH, "state": "active"}, None
@@ -255,6 +273,7 @@ class FakeGitHub:
                 del self.releases[int(m[1])]
                 return 204, None, None
             if method == "PATCH" and payload.get("draft") is False:
+                release.update({k: payload[k] for k in ("tag_name", "target_commitish") if k in payload})
                 if not self.tag(release["tag_name"]):  # GitHub would create it from target_commitish
                     git(self.repo, "update-ref", f"refs/tags/{release['tag_name']}", release["target_commitish"])
                 release.update(draft=False, immutable=self.publish_immutable)
@@ -457,6 +476,70 @@ class ReleaseRehearsal(unittest.TestCase):
         self.refused(self.release("0.1.0", sha), "is no longer the matching draft for v0.1.0")
         self.assertFalse([w for w in self.gh.writes if w[0] == "PATCH"])
         self.assertTrue(all(r["draft"] for r in self.gh.releases.values()))
+
+    def test_draft_retargeted_after_tagging_is_refused_or_published_only_as_approved(self) -> None:
+        sha = self.gh.commit()
+        self.gh.ci_run(sha)
+        rid: list[int] = []
+
+        def retarget_after(method: str, path: str) -> None:
+            # Every time the tag is read once it exists (inside finish, before the draft's last read).
+            if method == "GET" and "/git/ref/tags/v0.1.0" in path and self.gh.tag("v0.1.0"):
+                for release in self.gh.releases.values():
+                    release["tag_name"] = "v0.1.1"
+
+        self.gh.after_request = retarget_after
+        self.refused(self.release("0.1.0", sha), "is no longer the matching draft for v0.1.0")
+        self.assertFalse([w for w in self.gh.writes if w[0] == "PATCH"])
+        self.assertIsNone(self.gh.tag("v0.1.1"))
+
+        # Retargeted after the very last read: the publish request itself names the approved tag and commit.
+        for release in self.gh.releases.values():
+            release["tag_name"] = "v0.1.0"
+            rid.append(release["id"])
+
+        def retarget_after_last_read(method: str, path: str) -> None:
+            if method == "GET" and path.endswith(f"/releases/{rid[0]}") and self.gh.tag("v0.1.0"):
+                self.gh.releases[rid[0]]["tag_name"] = "v0.1.1"
+
+        self.gh.after_request = retarget_after_last_read
+        self.assertEqual(self.release("0.1.0", sha, "resume-release").returncode, 0)
+        self.assertEqual(self.published("0.1.0")["target_commitish"], sha)
+        self.assertIsNone(self.gh.tag("v0.1.1"))
+
+    def test_immutability_is_rechecked_at_each_write_boundary(self) -> None:
+        sha = self.gh.commit()
+        self.gh.ci_run(sha)
+        self.gh.fault("POST", r"/git/refs$", 500)  # leave a draft with provenance and no tag
+        self.refused(self.release("0.1.0", sha), "answered 500")
+        enabled, disabled = (200, {"enabled": True}), (200, {"enabled": False})
+        # Enabled when resume starts, disabled by the time it would create the tag.
+        self.gh.immutable_sequence = [enabled, disabled]
+        self.refused(self.release("0.1.0", sha, "resume-release"), "immutable releases are not enabled")
+        self.assertIsNone(self.gh.tag("v0.1.0"))
+        # Enabled through tagging, disabled right before publishing.
+        self.gh.immutable_sequence = [enabled, enabled, disabled]
+        self.refused(self.release("0.1.0", sha, "resume-release"), "immutable releases are not enabled")
+        self.assertEqual(self.gh.tag("v0.1.0"), sha)
+        self.assertFalse([w for w in self.gh.writes if w[0] == "PATCH"])
+        self.assertEqual(self.release("0.1.0", sha, "resume-release").returncode, 0)
+
+    def test_an_exported_settings_token_never_reaches_a_rehearsal(self) -> None:
+        sha = self.gh.commit()
+        self.gh.ci_run(sha)
+        self.gh.settings_token = "rehearsal-settings-token"
+        saved = os.environ.get("IMMUTABLE_RELEASES_TOKEN")
+        os.environ["IMMUTABLE_RELEASES_TOKEN"] = "ambient-sentinel"
+        try:
+            self.refused(self.release("0.1.0", sha), "are enabled (403)")
+            ok = self.release("0.1.0", sha, IMMUTABLE_RELEASES_TOKEN="rehearsal-settings-token")
+        finally:
+            if saved is None:
+                del os.environ["IMMUTABLE_RELEASES_TOKEN"]
+            else:
+                os.environ["IMMUTABLE_RELEASES_TOKEN"] = saved
+        self.assertEqual(ok.returncode, 0)
+        self.assertNotIn("Bearer ambient-sentinel", self.gh.settings_auth)
 
     def test_retry_keeps_the_drafts_ci_attempt_after_ci_reruns(self) -> None:
         sha = self.gh.commit()

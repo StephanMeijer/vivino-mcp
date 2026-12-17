@@ -327,14 +327,17 @@ def create_tag(gh: GitHub, tag: str, sha: str) -> None:
 
 
 def finish(gh: GitHub, release_id: int, record: dict[str, Any]) -> None:
-    """Publishes the draft once its tag name, marker, asset and the peeled tag all agree with `record`."""
-    ensure_immutable_releases(gh)
-    require_matching_draft(gh, release_id, record)
+    """Publishes the draft once its asset, the peeled tag, the immutability setting and the draft itself (read last)
+    all agree with `record`. The publish request names the approved tag and commit, so even a draft retargeted after
+    that last read is published as approved, never as another tag."""
     if read_asset(gh, release_id) != record:
         raise Refused(f"{ASSET} of release {release_id} does not match")
     if tag_commit(gh, record["tag"]) != record["sha"]:
         raise Refused(f"tag {record['tag']} does not point to {record['sha']}")
-    published = gh.json("PATCH", f"/repos/{REPO}/releases/{release_id}", {"draft": False, "make_latest": "true"})
+    ensure_immutable_releases(gh)
+    require_matching_draft(gh, release_id, record)
+    publish = {"draft": False, "make_latest": "true", "tag_name": record["tag"], "target_commitish": record["sha"]}
+    published = gh.json("PATCH", f"/repos/{REPO}/releases/{release_id}", publish)
     if published.get("draft") or published.get("tag_name") != record["tag"]:
         raise Refused(f"release {release_id} did not publish as {record['tag']}")
     if published.get("immutable") is not True:
@@ -383,6 +386,7 @@ def release(gh: GitHub, version: str, sha: str, source_dir: Path) -> str:
     if head != sha:
         raise Refused(f"{MAIN} moved to {head} before tagging; finish with resume-release")
     ensure_immutable_releases(gh)
+    require_matching_draft(gh, draft["id"], record)
     create_tag(gh, tag, sha)
     finish(gh, draft["id"], record)
     return sha
@@ -415,6 +419,7 @@ def resume_release(gh: GitHub, version: str, sha: str, source_dir: Path) -> str:
         raise Refused(f"{sha} is not in {MAIN}'s history")
     existing = tag_commit(gh, tag)
     if existing is None:
+        ensure_immutable_releases(gh)
         require_matching_draft(gh, draft["id"], record)
         create_tag(gh, tag, sha)
     elif existing != sha:
