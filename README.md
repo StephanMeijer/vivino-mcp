@@ -108,8 +108,9 @@ gh api repos/StephanMeijer/vivino-mcp/immutable-releases   # must show "enabled"
 gh variable set VIVINO_RELEASE_ENABLED --body true
 ```
 
-`release` and `resume-release` refuse to tag or publish unless that same check answers `"enabled": true`, and
-re-check right before publishing. Reading the setting needs repository administration read access, which the workflow
+`release` and `resume-release` refuse to tag or publish unless that same check answers `"enabled": true`. They
+repeat it right before creating the tag and again right before publishing. Each check is a separate request, so do
+not change the setting while a release run is in progress. Reading the setting needs repository administration read access, which the workflow
 token may not have. If the run refuses with "cannot confirm immutable releases are enabled (403)", store a
 fine-grained token for this repository only, with **Administration: read-only** and nothing else, as the secret
 `IMMUTABLE_RELEASES_TOKEN`. It is used for that one request.
