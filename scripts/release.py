@@ -372,18 +372,19 @@ def create_tag(gh: GitHub, tag: str, sha: str) -> None:
 
 
 def finish(gh: GitHub, release_id: int, record: dict[str, Any]) -> None:
-    """Publishes the draft once its asset, the peeled tag, the immutability setting and the draft itself (read last)
-    all agree with `record`. The publish request names the approved tag and commit, so even a draft retargeted after
-    that last read is published as approved, never as another tag."""
-    if read_asset(gh, release_id) != record:
-        raise Refused(f"{ASSET} of release {release_id} does not match")
-    if tag_commit(gh, record["tag"]) != record["sha"]:
-        raise Refused(f"tag {record['tag']} does not point to {record['sha']}")
+    """Publishes the draft at the publication boundary: the immutability setting first, then the provenance asset, the
+    peeled tag and the exact draft, all re-read after it and all agreeing with `record`, then the PATCH. The request
+    names the approved tag and commit, so a draft retargeted after the last read is still published as approved.
+    Sequential API reads cannot make the PATCH atomic: the release and tag must not be edited outside this workflow."""
     ensure_immutable_releases(gh)
+    if read_asset(gh, release_id) != record:
+        raise Refused(f"{ASSET} of release {release_id} changed or disappeared before publishing")
+    if tag_commit(gh, record["tag"]) != record["sha"]:
+        raise Refused(f"tag {record['tag']} does not point to {record['sha']} before publishing")
     require_matching_draft(gh, release_id, record)
     publish = {"draft": False, "make_latest": "true", "tag_name": record["tag"], "target_commitish": record["sha"]}
     published = gh.json("PATCH", f"/repos/{REPO}/releases/{release_id}", publish)
-    if published.get("draft") or published.get("tag_name") != record["tag"]:
+    if published.get("draft") is not False or published.get("tag_name") != record["tag"]:
         raise Refused(f"release {release_id} did not publish as {record['tag']}")
     if published.get("immutable") is not True:
         raise Refused(f"release {release_id} published but is NOT immutable; enable immutable releases (README)")

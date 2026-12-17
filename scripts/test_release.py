@@ -507,6 +507,34 @@ class ReleaseRehearsal(unittest.TestCase):
         self.assertEqual(self.published("0.1.0")["target_commitish"], sha)
         self.assertIsNone(self.gh.tag("v0.1.1"))
 
+    def test_provenance_or_tag_changing_at_the_publication_boundary_blocks_publishing(self) -> None:
+        for case in ("asset removed", "asset replaced", "tag moved"):
+            with self.subTest(case):
+                self.setUp()
+                sha = self.gh.commit()
+                self.gh.ci_run(sha)
+                stray = self.gh.commit()
+                git(self.gh.repo, "update-ref", "refs/heads/main", sha)
+                git(self.gh.repo, "checkout", "-q", "--detach", sha)
+
+                def change_during_settings_lookup(method: str, path: str, case: str = case, stray: str = stray) -> None:
+                    # Only once the tag exists, i.e. during finish()'s immutability lookup.
+                    if not (path.endswith("/immutable-releases") and self.gh.tag("v0.1.0")):
+                        return
+                    if case == "asset removed":
+                        self.gh.assets.clear()
+                    elif case == "asset replaced":
+                        for asset in self.gh.assets.values():
+                            asset["content"] = asset["content"].replace(b'"ci_run_attempt": 1', b'"ci_run_attempt": 2')
+                    else:
+                        git(self.gh.repo, "update-ref", "refs/tags/v0.1.0", stray)
+
+                self.gh.after_request = change_during_settings_lookup
+                reason = "does not point to" if case == "tag moved" else "changed or disappeared before publishing"
+                self.refused(self.release("0.1.0", sha), reason)
+                self.assertFalse([w for w in self.gh.writes if w[0] == "PATCH"], "no publish request")
+                self.assertTrue(all(r["draft"] is True for r in self.gh.releases.values()))
+
     def test_immutability_is_rechecked_at_each_write_boundary(self) -> None:
         sha = self.gh.commit()
         self.gh.ci_run(sha)

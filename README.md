@@ -97,7 +97,9 @@ full commit SHAs:
 
 Releases are GitHub Releases tagged `vX.Y.Z`, plus a multi-architecture (amd64, arm64) image at
 `ghcr.io/stephanmeijer/vivino-mcp:X.Y.Z`. Not published to crates.io. Tags and images are created **only** by
-`.github/workflows/release.yml`; never push a release tag or a GHCR tag by hand.
+`.github/workflows/release.yml`; never push a release tag or a GHCR tag by hand, and never edit an in-progress release draft,
+its `release-source.json` or its tag. The workflow re-reads all of them right before each write, but a sequence of
+API reads cannot make the final publish atomic against outside edits.
 
 **Not enabled yet.** Every job in `release.yml` is skipped until the repository variable `VIVINO_RELEASE_ENABLED` is
 `true`. Turn it on only after authorized Vivino access is integrated and smoke-tested, and after enabling immutable
