@@ -1,0 +1,9 @@
+# `cargo deny check advisories` runs in CI (ci.yml, job `audit`): a known vulnerability in the
+# dependency tree fails the build unless it is listed here with the reason it doesn't reach us.
+
+[advisories]
+ignore = [
+    # chrono unmaintained (no vulnerability): pulled in by rmcp and schemars only, no maintained release to move to.
+    # Don't depend on chrono directly; drop this once rmcp does.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained notice only; transitive via rmcp/schemars, no alternative release" },
+]
