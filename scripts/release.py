@@ -393,12 +393,17 @@ def finish(gh: GitHub, release_id: int, record: dict[str, Any]) -> None:
 # --- Modes -----------------------------------------------------------------------------------------------------------
 
 
+def require_current_main(gh: GitHub, sha: str, before: str) -> None:
+    """Fresh releases write only while `sha` is still main: checked again right before each such write."""
+    head = main_head(gh)
+    if head != sha:
+        raise Refused(f"{sha} is not current {MAIN} ({head}) {before}; see resume-release and cleanup-draft")
+
+
 def release(gh: GitHub, version: str, sha: str, source_dir: Path) -> str:
     tag = f"v{version}"
     ensure_immutable_releases(gh)
-    head = main_head(gh)
-    if head != sha:
-        raise Refused(f"{sha} is not current {MAIN} ({head}); a matching draft can be finished with resume-release")
+    require_current_main(gh, sha, "at the start")
     check_source(source_dir, version, sha)
     existing = tag_commit(gh, tag)
     if existing is not None:
@@ -417,10 +422,13 @@ def release(gh: GitHub, version: str, sha: str, source_dir: Path) -> str:
     else:
         run_id, attempt = verify_ci(gh, sha)
         record = record_for(version, sha, run_id, attempt)
+        require_current_main(gh, sha, "before creating the draft")
         draft = create_draft(gh, record)
     asset = read_asset(gh, draft["id"])
     if asset is None:
-        # Re-read the exact draft: still unpublished, same tag, same full marker. Upload to that validated state.
+        # Main must still be the approved SHA, and the exact draft re-read (still unpublished, same tag, same full
+        # marker) right before the upload; a superseded draft stays assetless and so eligible for cleanup-draft.
+        require_current_main(gh, sha, "before uploading provenance")
         upload_asset(gh, require_matching_draft(gh, draft["id"], record), record)
     elif asset != record:
         raise Refused(f"{ASSET} of draft {draft['id']} does not match")
@@ -428,9 +436,7 @@ def release(gh: GitHub, version: str, sha: str, source_dir: Path) -> str:
     require_matching_draft(gh, draft["id"], record)
     if read_asset(gh, draft["id"]) != record:
         raise Refused(f"draft {draft['id']} and {ASSET} disagree")
-    head = main_head(gh)
-    if head != sha:
-        raise Refused(f"{MAIN} moved to {head} before tagging; finish with resume-release")
+    require_current_main(gh, sha, "before tagging")
     ensure_immutable_releases(gh)
     require_matching_draft(gh, draft["id"], record)
     if read_asset(gh, draft["id"]) != record:

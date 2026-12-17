@@ -567,6 +567,43 @@ class ReleaseRehearsal(unittest.TestCase):
         self.assertEqual(len([w for w in self.gh.writes if "/uploads/" in w[1]]), 0)
         self.assertIsNone(self.gh.tag("v0.1.0"))
 
+    def test_main_advancing_during_ci_verification_blocks_draft_and_upload(self) -> None:
+        sha = self.gh.commit()
+        self.gh.ci_run(sha)
+        advanced: list[str] = []
+
+        def advance_during_ci(method: str, path: str) -> None:
+            # main moves on while CI is being verified; the draft (if any) is left untouched.
+            if method == "GET" and path.endswith("/jobs?per_page=100") and not advanced:
+                advanced.append(self.gh.commit())
+
+        # Fresh run: no draft is created.
+        self.gh.after_request = advance_during_ci
+        self.refused(self.release("0.1.0", sha), "before creating the draft")
+        self.assertEqual(self.gh.releases, {})
+        self.assertEqual(self.gh.writes, [])
+
+        # Retry of an assetless draft: no provenance upload, no tag, and the draft stays eligible for cleanup.
+        git(self.gh.repo, "update-ref", "refs/heads/main", sha)
+        git(self.gh.repo, "checkout", "-q", "--detach", sha)
+        self.gh.after_request = None
+        self.gh.fault("POST", r"/uploads/", 503)
+        self.refused(self.release("0.1.0", sha), "answered 503")
+        (draft,) = self.drafts()
+        writes = list(self.gh.writes)
+        advanced.clear()
+        self.gh.after_request = advance_during_ci
+        self.refused(self.release("0.1.0", sha), "before uploading provenance")
+        self.assertEqual(self.gh.writes, writes, "no upload or tag request")
+        self.assertFalse(self.gh.assets)
+        self.assertIsNone(self.gh.tag("v0.1.0"))
+        self.gh.after_request = None
+        rid = str(draft["id"])
+        cleanup = self.run_mode("cleanup-draft", "--version", "0.1.0", "--sha", sha, "--release-id", rid,
+                                "--confirm", f"delete-draft-{rid}")
+        self.assertEqual(cleanup.returncode, 0)
+        self.assertNotIn(draft["id"], self.gh.releases)
+
     def test_retry_keeps_the_drafts_ci_attempt_after_ci_reruns(self) -> None:
         sha = self.gh.commit()
         original = self.gh.ci_run(sha)
