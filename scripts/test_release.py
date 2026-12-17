@@ -541,6 +541,32 @@ class ReleaseRehearsal(unittest.TestCase):
         self.assertEqual(ok.returncode, 0)
         self.assertNotIn("Bearer ambient-sentinel", self.gh.settings_auth)
 
+    def test_retry_never_uploads_provenance_to_a_draft_changed_during_checks(self) -> None:
+        sha = self.gh.commit()
+        self.gh.ci_run(sha)
+        self.gh.fault("POST", r"/uploads/", 503)  # leave an assetless draft
+        self.refused(self.release("0.1.0", sha), "answered 503")
+        (draft,) = self.drafts()
+        original = draft["body"]
+        for case, change in (
+            ("marker edited", lambda d: d.update(body=original.replace(sha, "d" * 40))),
+            ("retargeted", lambda d: d.update(tag_name="v0.1.1")),
+            ("published", lambda d: d.update(draft=False)),
+        ):
+            with self.subTest(case):
+                draft.update(body=original, tag_name="v0.1.0", draft=True)
+
+                def change_during_ci(method: str, path: str, change=change) -> None:
+                    # The retry verifies the draft's recorded CI attempt; the draft changes right after.
+                    if method == "GET" and "/attempts/" in path and path.endswith("/jobs?per_page=100"):
+                        change(draft)
+
+                self.gh.after_request = change_during_ci
+                self.refused(self.release("0.1.0", sha), "is no longer the matching draft for v0.1.0")
+                self.assertFalse(self.gh.assets, "no provenance uploaded")
+        self.assertEqual(len([w for w in self.gh.writes if "/uploads/" in w[1]]), 0)
+        self.assertIsNone(self.gh.tag("v0.1.0"))
+
     def test_retry_keeps_the_drafts_ci_attempt_after_ci_reruns(self) -> None:
         sha = self.gh.commit()
         original = self.gh.ci_run(sha)

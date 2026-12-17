@@ -420,7 +420,8 @@ def release(gh: GitHub, version: str, sha: str, source_dir: Path) -> str:
         draft = create_draft(gh, record)
     asset = read_asset(gh, draft["id"])
     if asset is None:
-        upload_asset(gh, draft, record)
+        # Re-read the exact draft: still unpublished, same tag, same full marker. Upload to that validated state.
+        upload_asset(gh, require_matching_draft(gh, draft["id"], record), record)
     elif asset != record:
         raise Refused(f"{ASSET} of draft {draft['id']} does not match")
     # Both records agree, the draft still targets this tag, and main has not moved, before the tag exists.
