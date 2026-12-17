@@ -5,8 +5,6 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-/// Longest search text accepted, in characters, after trimming.
-pub const MAX_QUERY_CHARS: usize = 200;
 /// Results returned when the caller gives no limit.
 pub const DEFAULT_LIMIT: u8 = 10;
 /// Most results one search may return.
@@ -18,7 +16,6 @@ pub const MAX_WINE_ID_CHARS: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputError {
     EmptyQuery,
-    QueryTooLong,
     LimitOutOfRange,
     InvalidWineId,
 }
@@ -27,7 +24,6 @@ impl fmt::Display for InputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyQuery => f.write_str("query must contain text"),
-            Self::QueryTooLong => write!(f, "query must be at most {MAX_QUERY_CHARS} characters"),
             Self::LimitOutOfRange => write!(f, "limit must be between 1 and {MAX_LIMIT}"),
             Self::InvalidWineId => write!(
                 f,
@@ -48,9 +44,6 @@ impl SearchQuery {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(InputError::EmptyQuery);
-        }
-        if trimmed.chars().count() > MAX_QUERY_CHARS {
-            return Err(InputError::QueryTooLong);
         }
         Ok(Self(trimmed.to_owned()))
     }
@@ -145,10 +138,10 @@ mod tests {
     fn query_is_trimmed_and_bounded() {
         assert_eq!(SearchQuery::parse("  barolo \n").unwrap().as_str(), "barolo");
         assert_eq!(SearchQuery::parse(" \t "), Err(InputError::EmptyQuery));
-        assert!(SearchQuery::parse(&"é".repeat(MAX_QUERY_CHARS)).is_ok());
+        // The contract is "non-empty after trimming", with no length cap of its own.
         assert_eq!(
-            SearchQuery::parse(&"a".repeat(MAX_QUERY_CHARS + 1)),
-            Err(InputError::QueryTooLong)
+            SearchQuery::parse(&"é".repeat(1000)).unwrap().as_str().chars().count(),
+            1000
         );
     }
 

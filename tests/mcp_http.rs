@@ -197,13 +197,25 @@ async fn empty_results_bad_input_and_upstream_failures_are_distinct() {
     println!("observed: search_wines(\"no such wine\") -> {empty}");
     assert_eq!(empty, json!({"wines": []}));
 
+    // Any non-empty query fits the contract, however long: it reaches the provider, trimmed.
+    let long = format!("  {}  ", "nebbiolo ".repeat(40).trim_end());
+    let found = success(&call(&client, "search_wines", json!({"query": long})).await);
+    println!(
+        "observed: search_wines(<{}-char query>) -> {found}",
+        long.chars().count()
+    );
+    assert_eq!(found, json!({"wines": []}));
+    assert_eq!(
+        fixture.calls().last().unwrap(),
+        &format!("search query={:?} limit=10", long.trim())
+    );
+
     // Rejected before the provider sees them.
     let before = fixture.calls().len();
     for (tool, args) in [
         ("search_wines", json!({"query": "   "})),
         ("search_wines", json!({"query": "barolo", "limit": 0})),
         ("search_wines", json!({"query": "barolo", "limit": 26})),
-        ("search_wines", json!({"query": "x".repeat(201)})),
         ("search_wines", json!({})),
         ("search_wines", json!({"query": 7})),
         ("search_wines", json!({"query": "barolo", "limit": -1})),
@@ -214,12 +226,7 @@ async fn empty_results_bad_input_and_upstream_failures_are_distinct() {
         ("get_wine_details", json!({"wine_id": ""})),
     ] {
         let error = failure(&call(&client, tool, args.clone()).await);
-        let shown = if args.to_string().len() > 80 {
-            "<201-char query>".to_owned()
-        } else {
-            args.to_string()
-        };
-        println!("observed: {tool}({shown}) -> {error}");
+        println!("observed: {tool}({args}) -> {error}");
         assert_eq!(error["code"], "invalid_input");
         assert_eq!(error.as_object().unwrap().len(), 2, "only code and message: {error}");
     }
