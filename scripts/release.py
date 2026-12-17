@@ -157,8 +157,18 @@ def check_source(source_dir: Path, version: str, sha: str) -> None:
 
 
 def main_head(gh: GitHub) -> str:
+    """The commit main points to; anything but a well-formed commit SHA for refs/heads/main is a refusal."""
     ref = gh.json("GET", f"/repos/{REPO}/git/ref/heads/{MAIN}")
-    return ref["object"]["sha"]
+    obj = ref.get("object") if isinstance(ref, dict) else None
+    if (
+        not isinstance(ref, dict)
+        or ref.get("ref") != f"refs/heads/{MAIN}"
+        or not isinstance(obj, dict)
+        or obj.get("type") != "commit"
+        or not SHA_RE.match(str(obj.get("sha")))
+    ):
+        raise Refused(f"{MAIN} lookup answered an unexpected ref: {ref!r}")
+    return obj["sha"]
 
 
 def on_main(gh: GitHub, sha: str) -> bool:
@@ -277,15 +287,23 @@ def marker(release: dict[str, Any]) -> dict[str, Any] | None:
 def drafts_for(gh: GitHub, tag: str) -> list[dict[str, Any]]:
     drafts, page = [], 1
     while True:
-        batch = gh.json("GET", f"/repos/{REPO}/releases?per_page=100&page={page}")
-        drafts += [r for r in batch if r.get("draft") and r.get("tag_name") == tag]
+        batch = json_list(gh, f"/repos/{REPO}/releases?per_page=100&page={page}")
+        drafts += [r for r in batch if r.get("draft") is True and r.get("tag_name") == tag]
         if len(batch) < 100:
             return drafts
         page += 1
 
 
+def json_list(gh: GitHub, path: str) -> list[dict[str, Any]]:
+    """A JSON array of objects; an empty body, an object or anything else is a refusal, never an empty list."""
+    found = gh.json("GET", path)
+    if not isinstance(found, list) or not all(isinstance(item, dict) for item in found):
+        raise Refused(f"GET {path} answered {type(found).__name__}, not a list of objects")
+    return found
+
+
 def assets(gh: GitHub, release_id: int) -> list[dict[str, Any]]:
-    return gh.json("GET", f"/repos/{REPO}/releases/{release_id}/assets?per_page=100")
+    return json_list(gh, f"/repos/{REPO}/releases/{release_id}/assets?per_page=100")
 
 
 def read_asset(gh: GitHub, release_id: int) -> dict[str, Any] | None:
@@ -343,7 +361,7 @@ def upload_asset(gh: GitHub, release: dict[str, Any], record: dict[str, Any]) ->
 def require_matching_draft(gh: GitHub, release_id: int, record: dict[str, Any]) -> dict[str, Any]:
     """Re-reads the release: it must still be an unpublished draft for the record's tag, carrying the record."""
     release = gh.json("GET", f"/repos/{REPO}/releases/{release_id}")
-    if not release.get("draft") or release.get("tag_name") != record["tag"] or marker(release) != record:
+    if release.get("draft") is not True or release.get("tag_name") != record["tag"] or marker(release) != record:
         raise Refused(f"release {release_id} is no longer the matching draft for {record['tag']}")
     return release
 
@@ -414,6 +432,8 @@ def release(gh: GitHub, version: str, sha: str, source_dir: Path) -> str:
         raise Refused(f"{MAIN} moved to {head} before tagging; finish with resume-release")
     ensure_immutable_releases(gh)
     require_matching_draft(gh, draft["id"], record)
+    if read_asset(gh, draft["id"]) != record:
+        raise Refused(f"{ASSET} of draft {draft['id']} changed or disappeared before tagging")
     create_tag(gh, tag, sha)
     finish(gh, draft["id"], record)
     return sha
@@ -425,7 +445,8 @@ def marker_record(draft: dict[str, Any], version: str, sha: str) -> dict[str, An
     if not found or found.get("version") != version or found.get("sha") != sha:
         raise Refused(f"draft {draft['id']} for v{version} has a different marker; see cleanup-draft")
     record = record_for(version, sha, found.get("ci_run_id"), found.get("ci_run_attempt"))
-    if found != record or not all(isinstance(record[k], int) for k in ("ci_run_id", "ci_run_attempt")):
+    ids_ok = all(type(record[k]) is int and record[k] > 0 for k in ("ci_run_id", "ci_run_attempt"))
+    if found != record or not ids_ok:
         raise Refused(f"draft {draft['id']} marker is malformed")
     return record
 
@@ -464,14 +485,15 @@ def cleanup_draft(gh: GitHub, version: str, release_id: int, sha: str, confirm: 
     release = gh.get_or_none(f"/repos/{REPO}/releases/{release_id}")
     if release is None:
         raise Refused(f"release {release_id} not found")
-    if not release.get("draft"):
-        raise Refused(f"release {release_id} is published; never deleted")
+    if release.get("draft") is not True:
+        flag = release.get("draft")
+        raise Refused(f"release {release_id} is not an unpublished draft (draft={flag!r}); never deleted")
     if release.get("tag_name") != tag:
         raise Refused(f"release {release_id} is not the draft for {version} at {sha}")
     # The whole marker: repository, tag, version, SHA and an integer CI run and attempt.
     marker_record(release, version, sha)
-    present = assets(gh, release_id)
-    if present:
+    present = assets(gh, release_id)  # a confirmed (possibly empty) list, never a guess
+    if present != []:
         raise Refused(f"draft {release_id} has assets {[a.get('name') for a in present]}; use resume-release")
     existing = tag_commit(gh, tag)
     if existing is not None:
@@ -489,7 +511,7 @@ def provenance(gh: GitHub, version: str) -> str:
     """The commit a published release was built from, after its immutable record, tag and marker all agree."""
     tag = f"v{version}"
     release = gh.get_or_none(f"/repos/{REPO}/releases/tags/{tag}")
-    if release is None or release.get("draft"):
+    if release is None or release.get("draft") is not False:
         raise Refused(f"release {tag} is not published")
     if release.get("immutable") is not True:
         raise Refused(f"release {tag} is not immutable; its provenance cannot be trusted")

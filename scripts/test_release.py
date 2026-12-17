@@ -660,6 +660,10 @@ class ReleaseRehearsal(unittest.TestCase):
             ("another tag", {"tag": "v9.9.9"}),
             ("no CI run", {"ci_run_id": None}),
             ("text CI attempt", {"ci_run_attempt": "1"}),
+            ("boolean CI run", {"ci_run_id": True}),
+            ("boolean CI attempt", {"ci_run_attempt": False}),
+            ("zero CI run", {"ci_run_id": 0}),
+            ("negative CI attempt", {"ci_run_attempt": -1}),
         ):
             with self.subTest(case):
                 changed = json.dumps({**record, **change}, sort_keys=True)
@@ -668,6 +672,60 @@ class ReleaseRehearsal(unittest.TestCase):
                 self.refused(self.run_mode(*cleanup), "marker")
         self.assertIn(int(rid), self.gh.releases)
         self.assertFalse([w for w in self.gh.writes if w[0] == "DELETE"])
+
+    def test_cleanup_needs_confirmed_answers_before_delete(self) -> None:
+        sha = self.gh.commit()
+        self.gh.ci_run(sha)
+        self.gh.fault("POST", r"/uploads/", 503)  # draft without provenance or tag
+        self.refused(self.release("0.1.0", sha), "answered 503")
+        (draft,) = self.drafts()
+        rid = str(draft["id"])
+        self.gh.commit()  # superseded
+        cleanup = ("cleanup-draft", "--version", "0.1.0", "--sha", sha, "--release-id", rid,
+                   "--confirm", f"delete-draft-{rid}")
+        for case, (method, pattern, status, body), reason in (
+            ("empty asset list body", ("GET", r"/assets\?", 200, b""), "not a list of objects"),
+            ("object instead of asset list", ("GET", r"/assets\?", 200, b"{}"), "not a list of objects"),
+            ("null main SHA", ("GET", r"/git/ref/heads/main$", 200,
+                               b'{"ref":"refs/heads/main","object":{"type":"commit","sha":null}}'),
+             "main lookup answered an unexpected ref"),
+            ("main ref without object", ("GET", r"/git/ref/heads/main$", 200, b'{"ref":"refs/heads/main"}'),
+             "main lookup answered an unexpected ref"),
+        ):
+            with self.subTest(case):
+                self.gh.fault(method, pattern, status, body)
+                self.refused(self.run_mode(*cleanup), reason)
+        for flag in ("false", 1, None):
+            with self.subTest(draft=flag):
+                self.gh.releases[int(rid)]["draft"] = flag
+                self.refused(self.run_mode(*cleanup), "is not an unpublished draft")
+        self.assertFalse([w for w in self.gh.writes if w[0] == "DELETE"])
+        # Control: with well-formed answers the same cleanup goes through.
+        self.gh.releases[int(rid)]["draft"] = True
+        self.assertEqual(self.run_mode(*cleanup).returncode, 0)
+        self.assertNotIn(int(rid), self.gh.releases)
+
+    def test_fresh_release_rereads_provenance_right_before_tagging(self) -> None:
+        sha = self.gh.commit()
+        self.gh.ci_run(sha)
+
+        def swap_after_main_read(method: str, path: str) -> None:
+            if method == "GET" and path.endswith("/git/ref/heads/main"):
+                for asset in self.gh.assets.values():
+                    asset["content"] = asset["content"].replace(sha.encode(), b"e" * 40)
+
+        self.gh.after_request = swap_after_main_read
+        self.refused(self.release("0.1.0", sha), "changed or disappeared before tagging")
+        self.assertIsNone(self.gh.tag("v0.1.0"))
+        self.assertFalse([w for w in self.gh.writes if w[1].endswith("/git/refs")])
+
+        # Removed instead of replaced: same refusal, still no tag request.
+        self.gh.assets.clear()
+        self.gh.after_request = (
+            lambda method, path: self.gh.assets.clear() if path.endswith("/git/ref/heads/main") else None
+        )
+        self.refused(self.release("0.1.0", sha), "changed or disappeared before tagging")
+        self.assertFalse([w for w in self.gh.writes if w[1].endswith("/git/refs")])
 
     def test_successful_answers_without_an_object_are_never_absence(self) -> None:
         sha = self.gh.commit()
@@ -744,7 +802,7 @@ class ReleaseRehearsal(unittest.TestCase):
             self.refused(self.run_mode(*cleanup), reason)
 
         self.gh.releases[int(rid)]["draft"] = False
-        self.refused(self.run_mode(*cleanup), "is published; never deleted")
+        self.refused(self.run_mode(*cleanup), "is not an unpublished draft (draft=False); never deleted")
         self.assertIn(int(rid), self.gh.releases)
         self.assertFalse([w for w in self.gh.writes if w[0] == "DELETE"])
 
