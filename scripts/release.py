@@ -83,20 +83,37 @@ class GitHub:
             raise Refused(f"{method} {url}: no answer ({err})") from err
 
     def json(self, method: str, path: str, payload: Any = None, ok: tuple[int, ...] = (200,)) -> Any:
+        """The decoded answer; a JSON object or array, or None only for an empty body (e.g. 204)."""
         body = None if payload is None else json.dumps(payload).encode()
         status, _, data = self.request(method, path, body, content_type="application/json" if body else None)
         if status not in ok:
             raise Refused(f"{method} {path} answered {status}: {data[:300]!r}")
-        return json.loads(data) if data else None
+        if not data:
+            return None
+        return _structured(f"{method} {path}", data)
 
-    def get_or_none(self, path: str) -> Any:
-        """The JSON at `path`, or None only on a definite 404."""
+    def get_or_none(self, path: str) -> dict[str, Any] | None:
+        """The JSON object at `path`, or None only on a definite 404. Any other answer, including a 200 whose body
+        is not an object (null, a list, garbage), is a refusal, never mistaken for absence."""
         status, _, data = self.request("GET", path)
         if status == 404:
             return None
         if status != 200:
             raise Refused(f"GET {path} answered {status}: {data[:300]!r}")
-        return json.loads(data)
+        found = _structured(f"GET {path}", data)
+        if not isinstance(found, dict):
+            raise Refused(f"GET {path} answered 200 without a JSON object")
+        return found
+
+
+def _structured(what: str, data: bytes) -> Any:
+    try:
+        value = json.loads(data)
+    except json.JSONDecodeError as err:
+        raise Refused(f"{what} answered unreadable JSON") from err
+    if not isinstance(value, dict | list):
+        raise Refused(f"{what} answered {type(value).__name__}, not a JSON object or array")
+    return value
 
 
 # --- Inputs ----------------------------------------------------------------------------------------------------------
@@ -157,13 +174,15 @@ def tag_commit(gh: GitHub, tag: str) -> str | None:
         return None
     if ref.get("ref") != f"refs/tags/{tag}":
         raise Refused(f"tag lookup for {tag} returned {ref.get('ref')!r}")
-    obj = ref["object"]
+    obj = ref.get("object")
     for _ in range(5):
-        if obj["type"] == "commit":
+        if not isinstance(obj, dict) or not SHA_RE.match(str(obj.get("sha"))):
+            raise Refused(f"tag lookup for {tag} answered an unexpected object: {obj!r}")
+        if obj.get("type") == "commit":
             return obj["sha"]
-        if obj["type"] != "tag":
-            raise Refused(f"tag {tag} points to a {obj['type']}")
-        obj = gh.json("GET", f"/repos/{REPO}/git/tags/{obj['sha']}")["object"]
+        if obj.get("type") != "tag":
+            raise Refused(f"tag {tag} points to a {obj.get('type')!r}")
+        obj = gh.json("GET", f"/repos/{REPO}/git/tags/{obj['sha']}").get("object")
     raise Refused(f"tag {tag} is nested too deeply")
 
 
@@ -248,7 +267,11 @@ def marker(release: dict[str, Any]) -> dict[str, Any] | None:
     found = MARKER_RE.findall(release.get("body") or "")
     if len(found) != 1:
         return None
-    return json.loads(found[0])
+    try:
+        record = json.loads(found[0])
+    except json.JSONDecodeError:
+        return None
+    return record if isinstance(record, dict) else None
 
 
 def drafts_for(gh: GitHub, tag: str) -> list[dict[str, Any]]:
@@ -280,9 +303,13 @@ def read_asset(gh: GitHub, release_id: int) -> dict[str, Any] | None:
     if status != 200:
         raise Refused(f"{ASSET} of release {release_id} answered {status}")
     try:
-        return json.loads(data)
+        record = json.loads(data)
     except json.JSONDecodeError as err:
         raise Refused(f"{ASSET} of release {release_id} is not JSON") from err
+    if not isinstance(record, dict):
+        # Present but not a record: a conflict, never mistaken for "no asset yet".
+        raise Refused(f"{ASSET} of release {release_id} is not a JSON object")
+    return record
 
 
 def create_draft(gh: GitHub, record: dict[str, Any]) -> dict[str, Any]:
@@ -421,6 +448,8 @@ def resume_release(gh: GitHub, version: str, sha: str, source_dir: Path) -> str:
     if existing is None:
         ensure_immutable_releases(gh)
         require_matching_draft(gh, draft["id"], record)
+        if read_asset(gh, draft["id"]) != record:
+            raise Refused(f"{ASSET} of draft {draft['id']} changed or disappeared before tagging")
         create_tag(gh, tag, sha)
     elif existing != sha:
         raise Refused(f"tag {tag} points to {existing}, not {sha}")
@@ -437,9 +466,10 @@ def cleanup_draft(gh: GitHub, version: str, release_id: int, sha: str, confirm: 
         raise Refused(f"release {release_id} not found")
     if not release.get("draft"):
         raise Refused(f"release {release_id} is published; never deleted")
-    found = marker(release)
-    if release.get("tag_name") != tag or not found or found.get("version") != version or found.get("sha") != sha:
+    if release.get("tag_name") != tag:
         raise Refused(f"release {release_id} is not the draft for {version} at {sha}")
+    # The whole marker: repository, tag, version, SHA and an integer CI run and attempt.
+    marker_record(release, version, sha)
     present = assets(gh, release_id)
     if present:
         raise Refused(f"draft {release_id} has assets {[a.get('name') for a in present]}; use resume-release")

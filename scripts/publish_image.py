@@ -35,6 +35,8 @@ INDEX_TYPES = (OCI_INDEX, DOCKER_LIST)
 IMAGE_TYPES = (OCI_MANIFEST, DOCKER_MANIFEST)
 ACCEPT = ", ".join(INDEX_TYPES + IMAGE_TYPES)
 PLATFORMS = ("linux/amd64", "linux/arm64")
+# Variants a client on each platform accepts in an index descriptor (arm64 images are v8 or unmarked).
+VARIANTS = {"linux/amd64": (None,), "linux/arm64": (None, "v8")}
 REVISION = "org.opencontainers.image.revision"
 SOURCE = "org.opencontainers.image.source"
 VERSION = "org.opencontainers.image.version"
@@ -178,26 +180,33 @@ def matches(registry: Registry, found: Found, revision: str, source: str) -> str
     if found.media_type not in INDEX_TYPES:
         return f"it is a single {found.media_type} manifest, not a multi-platform index"
     index = json.loads(found.body)
+    if not isinstance(index, dict):
+        return "it is not a JSON object"
     annotations = index.get("annotations") or {}
     if annotations.get(REVISION) != revision or annotations.get(SOURCE) != source:
         return f"its revision is {annotations.get(REVISION)!r} from {annotations.get(SOURCE)!r}"
     # Exactly one descriptor per expected platform and nothing else: a client may pick any duplicate.
-    listed = []
-    for entry in index.get("manifests", []):
-        p = entry.get("platform") or {}
-        listed.append((f"{p.get('os')}/{p.get('architecture')}", entry.get("digest")))
-    names = [name for name, _ in listed]
+    entries = index.get("manifests")
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        return "its manifest list is malformed"
+    names = [f"{(e.get('platform') or {}).get('os')}/{(e.get('platform') or {}).get('architecture')}" for e in entries]
     missing = [p for p in PLATFORMS if p not in names]
     if missing:
         return f"it lacks {', '.join(missing)}"
     if sorted(names) != sorted(PLATFORMS):
         return f"it lists {sorted(names)}, not exactly one of each of {list(PLATFORMS)}"
-    platforms = dict(listed)
-    for platform, digest in platforms.items():
+    for name, entry in zip(names, entries, strict=True):
+        variant = (entry.get("platform") or {}).get("variant")
+        if variant not in VARIANTS[name]:
+            return f"its {name} descriptor selects variant {variant!r}"
         try:
-            platform_image(registry, platform, digest, revision, source)
+            # The referenced image must be what the descriptor claims, and match the provenance.
+            verified = platform_image(registry, name, str(entry.get("digest")), revision, source)
         except PublishError as err:
             return str(err)
+        for key in ("mediaType", "size"):
+            if entry.get(key) != verified[key]:
+                return f"its {name} descriptor says {key} {entry.get(key)!r}, the image has {verified[key]!r}"
     return None
 
 

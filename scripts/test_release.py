@@ -96,7 +96,7 @@ class FakeGitHub:
         # Called (under the lock) after each answer is built, so it changes state for later requests only.
         self.after_request: Any = None
         self.publish_immutable = True
-        self.faults: list[tuple[str, str, int]] = []
+        self.faults: list[tuple[str, str, int, bytes | None]] = []
         self.writes: list[tuple[str, str]] = []
         self.storage_auth: list[str | None] = []
         self.next_id = 100
@@ -149,9 +149,9 @@ class FakeGitHub:
         ]
         return run_id
 
-    def fault(self, method: str, pattern: str, status: int) -> None:
-        """The next `method` request whose path matches `pattern` answers `status` instead."""
-        self.faults.append((method, pattern, status))
+    def fault(self, method: str, pattern: str, status: int, body: bytes | None = None) -> None:
+        """The next `method` request whose path matches `pattern` answers `status` (and `body`) instead."""
+        self.faults.append((method, pattern, status, body))
 
     # HTTP.
 
@@ -177,10 +177,10 @@ class FakeGitHub:
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length else b""
                 with fake.lock:
-                    for i, (method, pattern, status) in enumerate(fake.faults):
+                    for i, (method, pattern, status, body) in enumerate(fake.faults):
                         if method == self.command and re.search(pattern, self.path):
                             del fake.faults[i]
-                            return self._send(status, {"message": "injected fault"})
+                            return self._send(status, body if body is not None else {"message": "injected fault"})
                     if self.command in ("POST", "PATCH", "PUT", "DELETE"):
                         fake.writes.append((self.command, self.path))
                     status, body, headers = fake.route(self.command, self.path, raw, self.headers)
@@ -632,7 +632,7 @@ class ReleaseRehearsal(unittest.TestCase):
         self.refused(self.run_mode("cleanup-draft", "--version", "0.1.0", "--sha", sha, "--release-id", rid),
                      "confirm must be exactly")
         self.refused(self.run_mode("cleanup-draft", "--version", "0.1.0", "--sha", newer, "--release-id", rid,
-                                   "--confirm", f"delete-draft-{rid}"), "is not the draft for 0.1.0 at")
+                                   "--confirm", f"delete-draft-{rid}"), "has a different marker")
         self.assertIn(int(rid), self.gh.releases)
 
         result = self.run_mode("cleanup-draft", "--version", "0.1.0", "--sha", sha, "--release-id", rid,
@@ -642,6 +642,82 @@ class ReleaseRehearsal(unittest.TestCase):
         # Starting over takes the new SHA with its own successful CI.
         self.assertEqual(self.release("0.1.0", newer).returncode, 0)
         self.assertEqual(self.gh.tag("v0.1.0"), newer)
+
+    def test_cleanup_refuses_a_marker_that_differs_beyond_version_and_sha(self) -> None:
+        sha = self.gh.commit()
+        self.gh.ci_run(sha)
+        self.gh.fault("POST", r"/uploads/", 503)  # draft without provenance or tag
+        self.refused(self.release("0.1.0", sha), "answered 503")
+        (draft,) = self.drafts()
+        rid = str(draft["id"])
+        self.gh.commit()  # superseded, so only the marker stands between cleanup and DELETE
+        body = draft["body"]
+        record = json.loads(re.search(r"<!-- vivino-mcp-release: (\{.*?\}) -->", body)[1])
+        cleanup = ("cleanup-draft", "--version", "0.1.0", "--sha", sha, "--release-id", rid,
+                   "--confirm", f"delete-draft-{rid}")
+        for case, change in (
+            ("another repository", {"repository": "someone/vivino-mcp"}),
+            ("another tag", {"tag": "v9.9.9"}),
+            ("no CI run", {"ci_run_id": None}),
+            ("text CI attempt", {"ci_run_attempt": "1"}),
+        ):
+            with self.subTest(case):
+                changed = json.dumps({**record, **change}, sort_keys=True)
+                draft["body"] = re.sub(r"<!-- vivino-mcp-release: .*? -->", f"<!-- vivino-mcp-release: {changed} -->",
+                                       body)
+                self.refused(self.run_mode(*cleanup), "marker")
+        self.assertIn(int(rid), self.gh.releases)
+        self.assertFalse([w for w in self.gh.writes if w[0] == "DELETE"])
+
+    def test_successful_answers_without_an_object_are_never_absence(self) -> None:
+        sha = self.gh.commit()
+        self.gh.ci_run(sha)
+        self.gh.fault("POST", r"/uploads/", 503)
+        self.refused(self.release("0.1.0", sha), "answered 503")
+        (draft,) = self.drafts()
+        rid = str(draft["id"])
+        self.gh.commit()
+        cleanup = ("cleanup-draft", "--version", "0.1.0", "--sha", sha, "--release-id", rid,
+                   "--confirm", f"delete-draft-{rid}")
+        for body in (b"null", b"[]", b"not json"):
+            self.gh.fault("GET", r"/git/ref/tags/v0\.1\.0$", 200, body)
+            self.refused(self.run_mode(*cleanup), "tag")
+        self.assertIn(int(rid), self.gh.releases)
+
+        # A provenance asset that is present but `null` is a conflict, not "no asset yet": no second upload.
+        git(self.gh.repo, "checkout", "-q", "main")
+        git(self.gh.repo, "reset", "-q", "--hard", sha)
+        git(self.gh.repo, "update-ref", "refs/heads/main", sha)
+        self.gh.next_id += 1
+        self.gh.assets[self.gh.next_id] = {"release": int(rid), "name": "release-source.json", "content": b"null"}
+        uploads = len([w for w in self.gh.writes if "/uploads/" in w[1]])
+        self.refused(self.release("0.1.0", sha), "is not a JSON object")
+        self.assertEqual(len([w for w in self.gh.writes if "/uploads/" in w[1]]), uploads)
+        self.assertIsNone(self.gh.tag("v0.1.0"))
+
+    def test_resume_rereads_provenance_right_before_tagging(self) -> None:
+        sha = self.gh.commit()
+        self.gh.ci_run(sha)
+        self.gh.fault("POST", r"/git/refs$", 500)  # draft with provenance, no tag
+        self.refused(self.release("0.1.0", sha), "answered 500")
+        (draft,) = self.drafts()
+
+        def swap_asset(method: str, path: str) -> None:
+            # Once resume has verified CI, the asset is replaced (then removed) before it would tag.
+            if method == "GET" and "/compare/" in path:
+                for asset in self.gh.assets.values():
+                    asset["content"] = asset["content"].replace(sha.encode(), b"f" * 40)
+
+        self.gh.after_request = swap_asset
+        self.refused(self.release("0.1.0", sha, "resume-release"), "changed or disappeared before tagging")
+        self.assertIsNone(self.gh.tag("v0.1.0"))
+
+        self.gh.after_request = lambda method, path: self.gh.assets.clear() if "/compare/" in path else None
+        for asset in self.gh.assets.values():
+            asset["content"] = asset["content"].replace(b"f" * 40, sha.encode())
+        self.refused(self.release("0.1.0", sha, "resume-release"), "changed or disappeared before tagging")
+        self.assertIsNone(self.gh.tag("v0.1.0"))
+        self.assertTrue(self.gh.releases[draft["id"]]["draft"])
 
     def test_cleanup_refuses_published_tagged_provenanced_or_unreadable_drafts(self) -> None:
         sha = self.gh.commit()
@@ -741,14 +817,21 @@ def push_image(base: str, repo: str, platform: str, revision: str, source: str =
 
 
 def put_index(base: str, repo: str, tag: str, entries: list[tuple[str, str]], revision: str,
-              source: str = SOURCE) -> str:
+              source: str = SOURCE, tweak: dict[str, Any] | None = None) -> str:
+    """An index over `entries`; `tweak` maps a platform to descriptor fields to override (e.g. a wrong size)."""
     manifests = []
     for platform, digest in entries:
         _, _, body = http("GET", f"{base}/v2/{repo}/manifests/{digest}",
                           headers={"Accept": "application/vnd.oci.image.manifest.v1+json"})
         os_name, arch = platform.split("/")
-        manifests.append({"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": digest,
-                          "size": len(body), "platform": {"architecture": arch, "os": os_name}})
+        descriptor = {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": digest,
+                      "size": len(body), "platform": {"architecture": arch, "os": os_name}}
+        for key, value in ((tweak or {}).get(platform) or {}).items():
+            if key == "variant":
+                descriptor["platform"]["variant"] = value
+            else:
+                descriptor[key] = value
+        manifests.append(descriptor)
     index = json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
                         "manifests": manifests, "annotations": {"org.opencontainers.image.revision": revision,
                                                                 "org.opencontainers.image.source": source}}).encode()
@@ -768,8 +851,9 @@ class PublisherCase(unittest.TestCase):
     def image(self, platform: str, revision: str, source: str = SOURCE) -> str:
         return push_image(self.base, self.repo, platform, revision, source)
 
-    def index(self, tag: str, entries: list[tuple[str, str]], revision: str) -> str:
-        return put_index(self.base, self.repo, tag, entries, revision)
+    def index(self, tag: str, entries: list[tuple[str, str]], revision: str,
+              tweak: dict[str, Any] | None = None) -> str:
+        return put_index(self.base, self.repo, tag, entries, revision, tweak=tweak)
 
     def tag(self) -> str | None:
         return tag_digest(self.base, self.repo, "0.1.0")
@@ -862,6 +946,27 @@ class DisposableRegistry(PublisherCase):
         existing = self.index("0.1.0", [("linux/amd64", amd)], rev)
         self.refused(self.publish(rev, amd, arm), "lacks linux/arm64")
         self.assertEqual(self.tag(), existing)
+
+    def test_existing_descriptor_must_be_usable_and_truthful(self) -> None:
+        rev = "7" * 40
+        amd, arm = self.image("linux/amd64", rev), self.image("linux/arm64", rev)
+        for tweak, reason in (
+            ({"linux/arm64": {"variant": "v7"}}, "selects variant 'v7'"),
+            ({"linux/amd64": {"size": 1}}, "descriptor says size 1"),
+            ({"linux/arm64": {"mediaType": "application/vnd.docker.distribution.manifest.v2+json"}},
+             "descriptor says mediaType"),
+        ):
+            with self.subTest(tweak=tweak):
+                self.repo = f"rehearsal/{uuid.uuid4().hex[:8]}"
+                amd, arm = self.image("linux/amd64", rev), self.image("linux/arm64", rev)
+                existing = self.index("0.1.0", [("linux/amd64", amd), ("linux/arm64", arm)], rev, tweak)
+                self.refused(self.publish(rev, amd, arm), reason)
+                self.assertEqual(self.tag(), existing)
+        # The same index with v8 (or no) variant is the expected image.
+        self.repo = f"rehearsal/{uuid.uuid4().hex[:8]}"
+        amd, arm = self.image("linux/amd64", rev), self.image("linux/arm64", rev)
+        self.index("0.1.0", [("linux/amd64", amd), ("linux/arm64", arm)], rev, {"linux/arm64": {"variant": "v8"}})
+        self.assertEqual(self.publish(rev, amd, arm).outputs["pushed"], "false")
 
     def test_duplicate_platform_descriptor_is_a_conflict(self) -> None:
         rev, stale = "9" * 40, "8" * 40
