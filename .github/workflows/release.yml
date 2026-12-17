@@ -1,0 +1,243 @@
+name: Release
+
+# Dispatched by a maintainer from main; nothing here runs on push. See README "Releasing" for when to use each mode.
+#   release         tag and publish VERSION at SHA (must be current main with a successful CI push run), then image
+#   resume-release  finish the matching draft for VERSION at SHA (SHA must still be in main's history), then image
+#   cleanup-draft   delete the superseded draft RELEASE_ID for VERSION at SHA; CONFIRM must be delete-draft-RELEASE_ID
+#   recover-image   publish the image of the already-published VERSION from its immutable provenance
+# Every job is skipped unless the repository variable VIVINO_RELEASE_ENABLED is 'true'. All modes share one
+# never-cancelled concurrency group per version. scripts/release.py does every check before the write it guards.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: What to do
+        type: choice
+        options: [release, resume-release, cleanup-draft, recover-image]
+        required: true
+      version:
+        description: Version without the v, e.g. 0.1.0
+        type: string
+        required: true
+      sha:
+        description: Full commit SHA (release, resume-release, cleanup-draft)
+        type: string
+        default: ""
+      release_id:
+        description: Draft release ID (cleanup-draft)
+        type: string
+        default: ""
+      confirm:
+        description: delete-draft-<release_id> (cleanup-draft)
+        type: string
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: release-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/stephanmeijer/vivino-mcp
+  SOURCE: https://github.com/StephanMeijer/vivino-mcp
+
+jobs:
+  release:
+    if: >-
+      vars.VIVINO_RELEASE_ENABLED == 'true' && github.repository == 'StephanMeijer/vivino-mcp'
+      && github.ref == 'refs/heads/main' && contains(fromJSON('["release", "resume-release"]'), inputs.mode)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # draft release, provenance asset, tag, publish
+      actions: read # verify the CI run
+    steps:
+      # The release tooling always comes from main; the requested commit is only read (Cargo.toml, CHANGELOG.md).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          path: source
+          persist-credentials: false
+      - name: ${{ inputs.mode }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Read-only access to repository administration, only to confirm immutable releases are on (README).
+          IMMUTABLE_RELEASES_TOKEN: ${{ secrets.IMMUTABLE_RELEASES_TOKEN }}
+          VIVINO_RELEASE_ENABLED: ${{ vars.VIVINO_RELEASE_ENABLED }}
+          MODE: ${{ inputs.mode }}
+          VERSION: ${{ inputs.version }}
+          SHA: ${{ inputs.sha }}
+        run: python3 scripts/release.py "$MODE" --version "$VERSION" --sha "$SHA" --source-dir source
+
+  cleanup-draft:
+    if: >-
+      vars.VIVINO_RELEASE_ENABLED == 'true' && github.repository == 'StephanMeijer/vivino-mcp'
+      && github.ref == 'refs/heads/main' && inputs.mode == 'cleanup-draft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # delete one draft release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VIVINO_RELEASE_ENABLED: ${{ vars.VIVINO_RELEASE_ENABLED }}
+          VERSION: ${{ inputs.version }}
+          SHA: ${{ inputs.sha }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: >-
+          python3 scripts/release.py cleanup-draft --version "$VERSION" --sha "$SHA"
+          --release-id "$RELEASE_ID" --confirm "$CONFIRM"
+
+  # The commit to build, read from the published release's immutable record and checked against its peeled tag.
+  # Shared by release, resume-release and recover-image.
+  provenance:
+    needs: release
+    if: >-
+      !cancelled() && vars.VIVINO_RELEASE_ENABLED == 'true' && github.repository == 'StephanMeijer/vivino-mcp'
+      && github.ref == 'refs/heads/main'
+      && (needs.release.result == 'success'
+          || (inputs.mode == 'recover-image' && needs.release.result == 'skipped'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.provenance.outputs.sha }}
+      version: ${{ steps.provenance.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: provenance
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VIVINO_RELEASE_ENABLED: ${{ vars.VIVINO_RELEASE_ENABLED }}
+          VERSION: ${{ inputs.version }}
+        run: python3 scripts/release.py provenance --version "$VERSION"
+
+  # One native build per architecture, pushed by digest only: nothing references it until `publish` tags it.
+  build:
+    needs: provenance
+    if: ${{ !cancelled() && needs.provenance.result == 'success' }}
+    name: build-${{ matrix.arch }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.provenance.outputs.sha }}
+          persist-credentials: false
+      - name: Checkout is the verified commit
+        env:
+          SHA: ${{ needs.provenance.outputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push by digest
+        env:
+          SHA: ${{ needs.provenance.outputs.sha }}
+          VERSION: ${{ needs.provenance.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          docker buildx build --platform "linux/$ARCH" --provenance=false --sbom=false \
+            --label "org.opencontainers.image.revision=$SHA" \
+            --label "org.opencontainers.image.source=$SOURCE" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.licenses=MPL-2.0" \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true" \
+            --metadata-file metadata.json .
+          mkdir -p digest
+          python3 -c 'import json; print(json.load(open("metadata.json"))["containerimage.digest"])' > "digest/$ARCH"
+          echo "linux/$ARCH: $(cat "digest/$ARCH")"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digest/${{ matrix.arch }}
+          retention-days: 1
+
+  # The one publisher: tags the version only after verifying both platform images against the provenance, and never
+  # replaces an existing tag (matching is a no-op, anything else fails).
+  publish:
+    needs: [provenance, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          path: digest
+          merge-multiple: true
+      - env:
+          REGISTRY_USERNAME: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ needs.provenance.outputs.sha }}
+          VERSION: ${{ needs.provenance.outputs.version }}
+        run: |
+          python3 scripts/publish_image.py --registry-url https://ghcr.io --repository "${IMAGE#ghcr.io/}" \
+            --version "$VERSION" --revision "$SHA" --source "$SOURCE" \
+            --digest "linux/amd64=$(cat digest/amd64)" --digest "linux/arm64=$(cat digest/arm64)"
+
+  # The release is complete only when anyone can pull and run it on both architectures. The first time, the
+  # package owner must set the new GHCR package to public, then re-run this job.
+  verify-public:
+    needs: [provenance, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    name: verify-public-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Anonymous pull and smoke
+        env:
+          SHA: ${{ needs.provenance.outputs.sha }}
+          VERSION: ${{ needs.provenance.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous-docker"
+          mkdir -p "$DOCKER_CONFIG" && echo '{}' > "$DOCKER_CONFIG/config.json"
+          docker pull --platform "linux/$ARCH" "$IMAGE:$VERSION"
+          revision=$(docker image inspect "$IMAGE:$VERSION" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+          test "$revision" = "$SHA" || { echo "image revision $revision, expected $SHA"; exit 1; }
+          scripts/image-smoke.sh "$IMAGE:$VERSION" published

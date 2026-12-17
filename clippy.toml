@@ -1,0 +1,4 @@
+# The deny lints in Cargo.toml ([lints.clippy]) are for server code: a failing test should panic.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

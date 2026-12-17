@@ -1,0 +1,6 @@
+# The single source of the Rust version for local builds, CI and the image build.
+# Keep the Dockerfile's rust:<version> tag and Cargo.toml's rust-version at the same version.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

@@ -1,0 +1,23 @@
+# Versioning only: release-plz prepares the next version from Conventional Commits, as in the other MCP servers,
+# but never tags, releases or publishes. A maintainer runs it locally and opens the release PR, so ordinary CI runs
+# on it without a bot token:
+#
+#   release-plz update        # bumps Cargo.toml + Cargo.lock and generates the CHANGELOG.md section
+#
+# CHANGELOG.md is only ever written by this command, including for the first release (0.1.0): never by hand.
+#
+# After that PR merges and its CI push run on main succeeds, the maintainer dispatches release.yml (mode `release`)
+# for the merged SHA. Tags (vX.Y.Z) and the GHCR image are created only by that workflow.
+#
+# shortcut: not published to crates.io (publish = false in Cargo.toml).
+
+[workspace]
+git_only = true
+git_tag_name = "v{{ version }}"
+# Tagging and GitHub releases belong to release.yml.
+git_release_enable = false
+git_tag_enable = false
+publish = false
+# Don't run `cargo update` in the release PR (no unrelated lockfile churn).
+dependencies_update = false
+semver_check = false
